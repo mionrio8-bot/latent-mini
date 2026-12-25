@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Latent Mini v4 — mobile-first dark web UI server for ComfyUI (ROCm / W7900D)."""
+"""Latent Mini v5 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import hmac
 import ipaddress
 import json
@@ -13,7 +14,9 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -21,6 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -31,9 +35,22 @@ COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFY_DIR = os.environ.get("COMFY_DIR", "/workspace/ComfyUI")
 GEN_TIMEOUT = float(os.environ.get("GEN_TIMEOUT", "300"))
 MINI_PASS = os.environ.get("MINI_PASS", "")
+TRAIN_DIR = os.environ.get("TRAIN_DIR", "/workspace/train_datasets")
+KM_REPO = os.environ.get("KM_REPO", "/workspace/KohakuMossTrainer")
+KM_PYTHON = os.environ.get("KM_PYTHON", "/workspace/km-venv/bin/python")
+KM_KOGINE = os.environ.get("KM_KOGINE", "/workspace/km-venv/bin/kogine")
 
 MAX_BODY_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_JSON_BYTES = 64 * 1024 * 1024
 MAX_LORA_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB single LoRA cap
+MAX_ZIP_BYTES = 250 * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
+MAX_DATASET_IMAGES = 300
+MAX_SINGLE_IMG_BYTES = 50 * 1024 * 1024
+MAX_CAPTION_BYTES = 64 * 1024
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+MIN_TRAIN_DISK_GB = 0.8
+WARN_TRAIN_DISK_GB = 2.0
 MAX_REDIRECTS = 5
 SESSION_TTL_SEC = 7 * 24 * 3600
 SESSION_COOKIE = "lm_session"
@@ -42,12 +59,44 @@ LORA_EXTS = {".safetensors"}
 MIME_TO_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
+JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+ALLOWED_TRAIN_ALGOS = {"lora", "lokr", "loha"}
+ALLOWED_TRAIN_RESOLUTIONS = {512, 768, 1024}
 
 SESSIONS: dict[str, float] = {}
 SESSIONS_LOCK = threading.Lock()
 DOWNLOAD_TASKS: dict[str, dict[str, Any]] = {}
 TASKS_LOCK = threading.Lock()
 MAX_TASKS_KEPT = 25
+
+TRAIN_LOCK = threading.Lock()
+TRAIN_PROC: subprocess.Popen[bytes] | None = None
+TRAIN_STATE: dict[str, Any] = {
+    "running": False,
+    "phase": "idle",
+    "job_id": None,
+    "out_name": None,
+    "step": 0,
+    "total_steps": 0,
+    "pct": 0,
+    "loss": None,
+    "lr": None,
+    "grad_norm": None,
+    "speed": "",
+    "eta": "",
+    "elapsed": "",
+    "loss_history": [],
+    "log_tail": [],
+    "exported_file": None,
+    "exported_size": 0,
+    "exported_path": None,
+    "error": None,
+    "warning": None,
+    "stop_requested": False,
+    "started_at": None,
+    "finished_at": None,
+}
 
 MODEL_DEFAULTS: dict[str, dict[str, Any]] = {
     "anima": {"steps": 10, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "clip_type": "stable_diffusion"},
@@ -594,7 +643,7 @@ def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, toke
     try:
         safe_url, _, _ = _validate_public_url(url)
         os.makedirs(loras_dir, exist_ok=True)
-        headers = {"User-Agent": "LatentMini/4.0"}
+        headers = {"User-Agent": "LatentMini/5.0"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(safe_url, headers=headers)
@@ -730,7 +779,7 @@ def _safe_thumb(url: Any) -> str:
 def _search_loras(source: str, query: str, token: str | None = None) -> dict[str, Any]:
     src = (source or "civitai").strip().lower()
     q = (query or "").strip()
-    headers = {"User-Agent": "LatentMini/4.0", "Accept": "application/json"}
+    headers = {"User-Agent": "LatentMini/5.0", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -851,6 +900,8 @@ def build_workflow(
     accel_strength: float = 1.0,
     extra_lora: str | None = None,
     extra_lora_strength: float = 0.8,
+    custom_lora: str | None = None,
+    custom_lora_strength: float = 0.8,
     models_info: dict[str, Any] | None = None,
     has_slg: bool | None = None,
     has_qwen_edit: bool | None = None,
@@ -932,15 +983,28 @@ def build_workflow(
         else:
             warnings.append("未找到 Qwen 8步 Turbo LoRA，已回退为标准模式。")
 
+    known_loras = set(info.get("loras", []))
+    applied_extra: str | None = None
     req_extra = (extra_lora or "").strip()
     if req_extra and req_extra != accel_file:
-        if req_extra in set(info.get("loras", [])):
+        if req_extra in known_loras:
+            applied_extra = req_extra
             model_id = add(
                 "LoraLoaderModelOnly",
                 {"model": [model_id, 0], "lora_name": req_extra, "strength_model": _clamp_float(extra_lora_strength, 0.0, 2.0, 0.8)},
             )
         else:
             warnings.append(f"未找到叠加 LoRA：{req_extra}，已跳过加载。")
+
+    req_custom = (custom_lora or "").strip()
+    if req_custom and req_custom != accel_file and req_custom != applied_extra:
+        if req_custom in known_loras:
+            model_id = add(
+                "LoraLoaderModelOnly",
+                {"model": [model_id, 0], "lora_name": req_custom, "strength_model": _clamp_float(custom_lora_strength, 0.0, 1.5, 0.8)},
+            )
+        else:
+            warnings.append(f"未找到自训/额外 LoRA：{req_custom}，已跳过加载。")
 
     if model == "moss" and not use_accel:
         if check_slg_available() if has_slg is None else bool(has_slg):
@@ -1083,6 +1147,1188 @@ def _submit_and_wait(workflow: dict[str, Any]) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# MOSS-Image-SFT LoRA Training (KohakuMossTrainer, pure stdlib)
+# ---------------------------------------------------------------------------
+
+_CAPTION_RE = re.compile(r"^\s*(\d+)\s*caption\b[^\[]*(?:\[[^,\]]*,\s*([^\]]+)\])?", re.IGNORECASE)
+_LATENT_RE = re.compile(r"^\s*(\d+)\s*latent\b[^\[]*(?:\[[^,\]]*,\s*([^\]]+)\])?", re.IGNORECASE)
+_WROTE_RE = re.compile(r"wrote\s+(\d+)\s+(embeddings|latents)\s+to\s+(.+)", re.IGNORECASE)
+_TQDM_STEP_RE = re.compile(
+    r"(?:train\s*:\s*)?(\d{1,3})%\|[^|]*\|\s*(\d+)/(\d+)\s*\[([^<\]]+)<([^,\]]+),\s*([^,\]]+)"
+)
+_KV_LOSS_RE = re.compile(r"\bloss=([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+_KV_LR_RE = re.compile(r"\blr=([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+_KV_GN_RE = re.compile(r"\bgrad_norm=([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+_EXPORTED_RE = re.compile(r"\bexported\s+(.+?\.safetensors)\s*$", re.IGNORECASE)
+_TRAINSTATE_STEP_RE = re.compile(r"TrainState\(.*?\bstep=(\d+)")
+_TRAINSTATE_OK_RE = re.compile(r"\bok=(True|False)\b")
+_NUM_PREFIX_RE = re.compile(r"^(\d+)")
+
+
+def sanitize_job_id(job_id: str) -> str:
+    if not isinstance(job_id, str):
+        raise ValueError("任务名必须为字符串")
+    s = job_id.strip()
+    if not JOB_ID_RE.match(s) or s in (".", ".."):
+        raise ValueError("任务名仅支持字母、数字、下划线和短横线（1–40 字符）")
+    return s
+
+
+def _train_job_dir(job_id: str, train_dir: str | None = None, must_exist: bool = False) -> str:
+    jid = sanitize_job_id(job_id)
+    base = os.path.realpath(train_dir or TRAIN_DIR)
+    target = os.path.realpath(os.path.join(base, jid))
+    if os.path.commonpath([base, target]) != base or target == base:
+        raise ValueError("非法任务路径")
+    if must_exist and not os.path.isdir(target):
+        raise ValueError(f"任务不存在：{jid}")
+    return target
+
+
+def _job_paths(job_dir: str) -> dict[str, str]:
+    return {
+        "job": job_dir,
+        "images": os.path.join(job_dir, "images"),
+        "cache": os.path.join(job_dir, "cache"),
+        "runs": os.path.join(job_dir, "runs"),
+        "configs": os.path.join(job_dir, "configs"),
+        "meta": os.path.join(job_dir, "meta.json"),
+    }
+
+
+def _dir_size_bytes(path: str) -> int:
+    if not os.path.isdir(path):
+        return 0
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                if os.path.isfile(fp) and not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+            except OSError:
+                pass
+    return total
+
+
+def _read_job_meta(job_dir: str) -> dict[str, Any]:
+    mp = os.path.join(job_dir, "meta.json")
+    if os.path.isfile(mp):
+        try:
+            with open(mp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"caption_mode": "nl", "trigger_word": "", "created_at": int(time.time())}
+
+
+def _write_job_meta(job_dir: str, meta: dict[str, Any]) -> None:
+    os.makedirs(job_dir, exist_ok=True)
+    mp = os.path.join(job_dir, "meta.json")
+    tmp = mp + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, mp)
+
+
+def _detect_image_ext(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8"):
+        return ".jpg"
+    if raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP":
+        return ".webp"
+    return ""
+
+
+def _read_caption_text(img_path: str) -> str:
+    stem, _ = os.path.splitext(img_path)
+    txt_path = stem + ".txt"
+    if not os.path.isfile(txt_path):
+        return ""
+    try:
+        with open(txt_path, "rb") as f:
+            raw = f.read(MAX_CAPTION_BYTES)
+        return raw.decode("utf-8", errors="replace").replace("\x00", "").strip()
+    except OSError:
+        return ""
+
+
+def _write_caption_text(img_path: str, caption: str) -> None:
+    stem, _ = os.path.splitext(img_path)
+    txt_path = stem + ".txt"
+    clean = str(caption or "").replace("\x00", "")
+    raw = clean.encode("utf-8")[:MAX_CAPTION_BYTES]
+    tmp = txt_path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(raw)
+    os.replace(tmp, txt_path)
+
+
+def _image_sort_key(name: str) -> tuple[int, int, str]:
+    m = _NUM_PREFIX_RE.match(name)
+    if m:
+        return (0, int(m.group(1)), name.lower())
+    return (1, 0, name.lower())
+
+
+def _list_job_images(ds_dir: str) -> list[dict[str, Any]]:
+    if not os.path.isdir(ds_dir):
+        return []
+    names: list[str] = []
+    for name in os.listdir(ds_dir):
+        if name.startswith(".") or os.path.splitext(name)[1].lower() not in IMAGE_EXTS:
+            continue
+        if _resolve_safe_file(ds_dir, name, IMAGE_EXTS):
+            names.append(name)
+    names.sort(key=_image_sort_key)
+    out: list[dict[str, Any]] = []
+    for idx, name in enumerate(names, start=1):
+        fp = os.path.join(ds_dir, name)
+        try:
+            sz = os.path.getsize(fp)
+        except OSError:
+            sz = 0
+        out.append({
+            "index": idx,
+            "filename": name,
+            "caption": _read_caption_text(fp),
+            "size_bytes": sz,
+        })
+    return out
+
+
+def _next_image_index(ds_dir: str) -> int:
+    max_idx = 0
+    if os.path.isdir(ds_dir):
+        for name in os.listdir(ds_dir):
+            if os.path.splitext(name)[1].lower() not in IMAGE_EXTS:
+                continue
+            m = _NUM_PREFIX_RE.match(name)
+            if m:
+                max_idx = max(max_idx, int(m.group(1)))
+    return max_idx + 1
+
+
+def _sanitize_run_slug(name: str) -> str:
+    stem, _ = os.path.splitext(str(name or "").strip())
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem).strip("_-")
+    return (slug[:40] or "moss_lora")
+
+
+def detect_fused_qkv(safetensors_path: str) -> bool:
+    """Inspect safetensors JSON header to detect fused QKV DiT attention weights."""
+    if not safetensors_path or not os.path.isfile(safetensors_path):
+        return False
+    try:
+        with open(safetensors_path, "rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                return False
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len <= 0 or header_len > MAX_SAFETENSORS_HEADER_BYTES:
+                return False
+            raw_header = f.read(header_len)
+            if len(raw_header) != header_len:
+                return False
+        header = json.loads(raw_header.decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        for key in header.keys():
+            if key == "__metadata__":
+                continue
+            low = key.lower()
+            if ".qkv." in low or "_qkv" in low or "proj.qkv" in low:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def discover_train_models(comfy_dir: str | None = None) -> dict[str, Any]:
+    cdir = comfy_dir or COMFY_DIR
+    weights_dir = os.path.join(cdir, "models")
+    unets = _scan_safetensors("diffusion_models", cdir)
+    clips = _scan_safetensors("text_encoders", cdir)
+    vaes = _scan_safetensors("vae", cdir)
+
+    tr = _pick_prefer_bf16(unets, ["moss_image_sft", "moss"]) or "moss_image_sft_bf16.safetensors"
+    te = _pick_prefer_bf16(clips, ["qwen3.5_9b", "qwen_3_5_9b", "qwen3_5", "qwen3.5", "9b", "moss"]) or "qwen3.5_9b_bf16.safetensors"
+    vae = _pick_first(vaes, ["flux2-vae.safetensors", "flux2", "flux_2", "moss"], ("qwen_image",)) or "flux2-vae.safetensors"
+
+    tr_path = os.path.join(weights_dir, "diffusion_models", tr)
+    te_path = os.path.join(weights_dir, "text_encoders", te)
+    vae_path = os.path.join(weights_dir, "vae", vae)
+
+    missing: list[str] = []
+    if not os.path.isfile(tr_path):
+        missing.append(f"diffusion_models/{tr}")
+    if not os.path.isfile(te_path):
+        missing.append(f"text_encoders/{te}")
+    if not os.path.isfile(vae_path):
+        missing.append(f"vae/{vae}")
+
+    return {
+        "weights_dir": weights_dir,
+        "transformer": tr,
+        "text_encoder": te,
+        "vae": vae,
+        "transformer_path": tr_path,
+        "text_encoder_path": te_path,
+        "vae_path": vae_path,
+        "ready": len(missing) == 0,
+        "missing": missing,
+        "detected_fused_qkv": detect_fused_qkv(tr_path) if os.path.isfile(tr_path) else False,
+    }
+
+
+def compute_recommended_params(n_images: int) -> dict[str, Any]:
+    n = max(1, int(n_images or 1))
+    if n <= 5:
+        steps = max(100, n * 60)
+        dim, alpha, lr = 16, 16, 1e-4
+    elif n <= 15:
+        steps = max(200, int(round((n * 40) / 50.0) * 50))
+        dim, alpha, lr = 16, 16, 1e-4
+    elif n <= 35:
+        steps = max(500, min(1000, int(round((n * 30) / 50.0) * 50)))
+        dim, alpha, lr = 32, 32, 1e-4
+    elif n <= 80:
+        steps = max(900, min(1800, int(round((n * 24) / 50.0) * 50)))
+        dim, alpha, lr = 32, 32, 1e-4
+    elif n <= 150:
+        steps = max(1600, min(2600, int(round((n * 18) / 100.0) * 100)))
+        dim, alpha, lr = 32, 32, 8e-5
+    else:
+        steps = max(2400, min(4000, int(round((n * 14) / 100.0) * 100)))
+        dim, alpha, lr = 64, 64, 8e-5
+
+    warmup = 0 if steps <= 10 else min(100, max(1, steps // 10))
+    save_every = steps if steps <= 300 else max(100, min(steps, int(round((steps / 4.0) / 50.0) * 50)))
+    return {
+        "n_images": n,
+        "steps": steps,
+        "warmup": warmup,
+        "dim": dim,
+        "alpha": alpha,
+        "lr": lr,
+        "resolution": 1024,
+        "save_every": save_every,
+        "algo": "lora",
+        "preset": "attn-mlp",
+        "flip": False,
+        "fused_qkv": "auto",
+        "caption_variants": 1,
+    }
+
+
+def normalize_train_params(raw: dict[str, Any], n_images: int) -> dict[str, Any]:
+    rec = compute_recommended_params(n_images)
+    mode = str(raw.get("param_mode") or "auto").strip().lower()
+    src = rec if mode == "auto" else {**rec, **raw}
+
+    try:
+        steps = int(float(src.get("steps", rec["steps"])))
+    except (TypeError, ValueError):
+        steps = rec["steps"]
+    steps = max(1, min(10000, steps))
+
+    if steps <= 10:
+        warmup = 0
+    else:
+        try:
+            w_val = src.get("warmup")
+            warmup = min(100, max(0, steps // 10)) if w_val in (None, "") else int(float(w_val))
+        except (TypeError, ValueError):
+            warmup = min(100, max(0, steps // 10))
+        warmup = max(0, min(steps - 1, warmup))
+
+    try:
+        dim = int(float(src.get("dim", rec["dim"])))
+    except (TypeError, ValueError):
+        dim = rec["dim"]
+    dim = max(4, min(256, dim))
+
+    try:
+        alpha = int(float(src.get("alpha", dim)))
+    except (TypeError, ValueError):
+        alpha = dim
+    alpha = max(1, min(256, alpha))
+
+    try:
+        lr = float(src.get("lr", rec["lr"]))
+    except (TypeError, ValueError):
+        lr = rec["lr"]
+    lr = max(1e-7, min(1e-2, lr))
+
+    try:
+        res = int(float(src.get("resolution", rec["resolution"])))
+    except (TypeError, ValueError):
+        res = rec["resolution"]
+    if res not in ALLOWED_TRAIN_RESOLUTIONS:
+        res = min(ALLOWED_TRAIN_RESOLUTIONS, key=lambda r: abs(r - res))
+
+    try:
+        save_every = int(float(src.get("save_every", rec["save_every"])))
+    except (TypeError, ValueError):
+        save_every = rec["save_every"]
+    save_every = max(1, min(steps, save_every))
+
+    algo = str(src.get("algo", "lora")).strip().lower()
+    if algo not in ALLOWED_TRAIN_ALGOS:
+        algo = "lora"
+
+    preset = str(src.get("preset", "attn-mlp")).strip() or "attn-mlp"
+    if not re.match(r"^[a-zA-Z0-9_-]{1,32}$", preset):
+        preset = "attn-mlp"
+
+    flip = bool(src.get("flip", False))
+    caption_mode = str(raw.get("caption_mode") or src.get("caption_mode") or "nl").strip().lower()
+    if caption_mode not in ("nl", "tags"):
+        caption_mode = "nl"
+
+    try:
+        cap_vars = int(float(src.get("caption_variants", 1)))
+    except (TypeError, ValueError):
+        cap_vars = 1
+    cap_vars = max(1, min(4 if caption_mode == "tags" else 2, cap_vars))
+
+    fused_raw = src.get("fused_qkv", "auto")
+    if isinstance(fused_raw, bool):
+        fused_qkv = "true" if fused_raw else "false"
+    else:
+        fused_qkv = str(fused_raw or "auto").strip().lower()
+        if fused_qkv not in ("auto", "true", "false"):
+            fused_qkv = "auto"
+
+    return {
+        "steps": steps,
+        "warmup": warmup,
+        "dim": dim,
+        "alpha": alpha,
+        "lr": lr,
+        "resolution": res,
+        "save_every": save_every,
+        "algo": algo,
+        "preset": preset,
+        "flip": flip,
+        "caption_mode": caption_mode,
+        "caption_variants": cap_vars,
+        "fused_qkv": fused_qkv,
+        "log_every": 1 if steps <= 50 else 10,
+    }
+
+
+def generate_km_configs(
+    *,
+    ds_dir: str,
+    cache_dir: str,
+    runs_dir: str,
+    run_name: str,
+    weights_dir: str,
+    transformer: str,
+    text_encoder: str,
+    vae: str,
+    params: dict[str, Any],
+    detected_fused_qkv: bool = False,
+) -> tuple[str, str]:
+    """Generate two separate KohakuMossTrainer configs: (data_py, train_py).
+
+    CRITICAL: data.py MUST NOT define TRANSFORMER, TEXT_ENCODER, or VAE so it does not
+    shadow cache_text.py's Python factory dotted path!
+    """
+    steps = max(1, min(10000, int(params["steps"])))
+    if steps <= 10:
+        warmup = 0
+    else:
+        raw_w = params.get("warmup")
+        warmup = min(100, max(0, steps // 10)) if raw_w is None else max(0, min(steps - 1, int(raw_w)))
+
+    res = int(params.get("resolution", 1024))
+    if res not in ALLOWED_TRAIN_RESOLUTIONS:
+        res = 1024
+    target_area = res * res
+
+    cap_mode = str(params.get("caption_mode", "nl")).lower()
+    if cap_mode not in ("nl", "tags"):
+        cap_mode = "nl"
+    cap_variants = max(1, min(4 if cap_mode == "tags" else 2, int(params.get("caption_variants", 1))))
+
+    if cap_mode == "tags":
+        caption_cfg: dict[str, Any] = {
+            "template": "tags",
+            "keep": ["artist"],
+            "shuffle": True,
+            "tag_dropout": 0.1,
+            "underscores": True,
+            "unescape": True,
+        }
+    else:
+        caption_cfg = {"template": "nl"}
+
+    datasets_cfg = [{"source": "folder", "path": ds_dir, "txt_as": cap_mode}]
+
+    fused_opt = params.get("fused_qkv", "auto")
+    if isinstance(fused_opt, bool):
+        save_fused_qkv = fused_opt
+    else:
+        low_opt = str(fused_opt).strip().lower()
+        if low_opt == "true":
+            save_fused_qkv = True
+        elif low_opt == "false":
+            save_fused_qkv = False
+        else:
+            save_fused_qkv = bool(detected_fused_qkv)
+
+    algo = str(params.get("algo", "lora")).strip().lower()
+    if algo not in ALLOWED_TRAIN_ALGOS:
+        algo = "lora"
+    preset = str(params.get("preset", "attn-mlp")).strip() or "attn-mlp"
+    dim = max(4, min(256, int(params.get("dim", 32))))
+    alpha = max(1, min(256, int(params.get("alpha", dim))))
+    lr = float(params.get("lr", 1e-4))
+    save_every = max(1, min(steps, int(params.get("save_every", steps))))
+    log_every = 1 if steps <= 50 else max(1, int(params.get("log_every", 10)))
+    flip = bool(params.get("flip", False))
+
+    shared_lines = [
+        f"DATASETS = {datasets_cfg!r}",
+        f"CAPTION = {caption_cfg!r}",
+        f"CAPTION_VARIANTS = {cap_variants!r}",
+        f"CACHE_DIR = {cache_dir!r}",
+        'CACHE_DTYPE = "bf16"',
+        'RESOLUTION_MODE = "resize"',
+        f"TARGET_AREA = {target_area!r}",
+        "SIZE_STEP = 16",
+        'VAE_ENCODE = {"memory": "resident", "compile": "off"}',
+        'TEXT_ENCODE = {"memory": "offload", "dtype": "bf16"}',
+    ]
+
+    data_py = "# Auto-generated by Latent Mini v5 (data caching config)\n" + "\n".join(shared_lines) + "\n"
+
+    train_lines = [
+        "# Auto-generated by Latent Mini v5 (MOSS-Image-SFT LoRA config)",
+        f"WEIGHTS = {weights_dir!r}",
+        'VARIANT = "sft"',
+        f"TRANSFORMER = {transformer!r}",
+        f"TEXT_ENCODER = {text_encoder!r}",
+        f"VAE = {vae!r}",
+        *shared_lines,
+        'LATENT_CACHE = "offline"',
+        'TEXT_CACHE = "offline"',
+        f"ALGO = {algo!r}",
+        f"PRESET = {preset!r}",
+        f"DIM = {dim!r}",
+        f"ALPHA = {alpha!r}",
+        'ADAPTER_MODE = "bypass"',
+        f"FLIP = {flip!r}",
+        'PRECISION = "bf16"',
+        'MEMORY_PROFILE = "balanced"',
+        'TUNE = "off"',
+        'COMPILE = "off"',
+        'KERNELS = {"lycoris": "torch"}',
+        f'SCHEDULE = {{"mode": "cosine", "warmup": {warmup!r}, "end": -1, "min_value": 0.1}}',
+        f"LR = {lr!r}",
+        f"STEPS = {steps!r}",
+        f"SAVE_EVERY = {save_every!r}",
+        "KEEP_LAST = 1",
+        f"LOG_EVERY = {log_every!r}",
+        "SAMPLE_EVERY = 0",
+        'SAVE_FORMAT = "comfy"',
+        f"SAVE_FUSED_QKV = {save_fused_qkv!r}",
+        "CHECKPOINT_EXPORT = False",
+        "FINAL_CHECKPOINT = False",
+        "NUM_WORKERS = 0",
+        "PIN_MEMORY = False",
+        f"OUTPUT_DIR = {runs_dir!r}",
+        f"RUN_NAME = {run_name!r}",
+    ]
+    train_py = "\n".join(train_lines) + "\n"
+    return data_py, train_py
+
+
+def _strip_ansi(line: str) -> str:
+    return ANSI_RE.sub("", line or "")
+
+
+def parse_train_log_line(raw_line: str) -> dict[str, Any]:
+    """Parse real KohakuMossTrainer stdout/stderr progress lines."""
+    clean = _strip_ansi(raw_line).strip()
+    out: dict[str, Any] = {"clean": clean}
+    if not clean:
+        return out
+
+    m_exp = _EXPORTED_RE.search(clean)
+    if m_exp:
+        out["exported_path"] = m_exp.group(1).strip()
+        return out
+
+    m_step = _TQDM_STEP_RE.search(clean)
+    if m_step:
+        out["kind"] = "progress"
+        out["pct"] = max(0, min(100, int(m_step.group(1))))
+        out["step"] = int(m_step.group(2))
+        out["total_steps"] = int(m_step.group(3))
+        out["elapsed"] = m_step.group(4).strip()
+        out["eta"] = m_step.group(5).strip()
+        out["speed"] = m_step.group(6).strip()
+        m_l = _KV_LOSS_RE.search(clean)
+        if m_l:
+            out["loss"] = float(m_l.group(1))
+        m_lr = _KV_LR_RE.search(clean)
+        if m_lr:
+            out["lr"] = float(m_lr.group(1))
+        m_gn = _KV_GN_RE.search(clean)
+        if m_gn:
+            out["grad_norm"] = float(m_gn.group(1))
+        return out
+
+    if "TrainState(" in clean:
+        out["kind"] = "train_state"
+        ms = _TRAINSTATE_STEP_RE.search(clean)
+        if ms:
+            out["step"] = int(ms.group(1))
+        ml = _KV_LOSS_RE.search(clean)
+        if ml:
+            out["loss"] = float(ml.group(1))
+        mlr = _KV_LR_RE.search(clean)
+        if mlr:
+            out["lr"] = float(mlr.group(1))
+        mok = _TRAINSTATE_OK_RE.search(clean)
+        if mok:
+            out["ok"] = (mok.group(1) == "True")
+        return out
+
+    m_w = _WROTE_RE.search(clean)
+    if m_w:
+        out["kind"] = "wrote_cache"
+        out["cache_count"] = int(m_w.group(1))
+        out["cache_type"] = m_w.group(2).lower()
+        return out
+
+    m_c = _CAPTION_RE.match(clean)
+    if m_c:
+        out["kind"] = "caption_progress"
+        out["done"] = int(m_c.group(1))
+        if m_c.group(2):
+            out["speed"] = m_c.group(2).strip()
+        return out
+
+    m_lt = _LATENT_RE.match(clean)
+    if m_lt:
+        out["kind"] = "latent_progress"
+        out["done"] = int(m_lt.group(1))
+        if m_lt.group(2):
+            out["speed"] = m_lt.group(2).strip()
+        return out
+
+    return out
+
+
+def _validate_zip_entry_name(raw_name: str) -> str:
+    if "\x00" in raw_name or "\\" in raw_name:
+        raise ValueError(f"压缩包包含非法路径字符：{raw_name[:60]}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"压缩包包含绝对路径，已拒绝：{raw_name[:60]}")
+    # Reject Windows drive letters like C:/foo
+    first = raw_name.split("/", 1)[0]
+    if ":" in first:
+        raise ValueError(f"压缩包包含非法盘符路径，已拒绝：{raw_name[:60]}")
+    parts = raw_name.split("/")
+    if any(p == ".." for p in parts):
+        raise ValueError(f"压缩包包含路径穿越（..），已拒绝：{raw_name[:60]}")
+    # Normalize benign leading "./" or repeated slashes
+    clean_parts = [p for p in parts if p not in ("", ".")]
+    return "/".join(clean_parts)
+
+
+def extract_zip_safely(zip_path: str, ds_dir: str, existing_count: int | None = None) -> dict[str, Any]:
+    """Safely extract images + matching .txt sidecar captions from a ZIP archive."""
+    os.makedirs(ds_dir, exist_ok=True)
+    cur_count = len(_list_job_images(ds_dir)) if existing_count is None else int(existing_count)
+    try:
+        zf = zipfile.ZipFile(zip_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("ZIP 压缩包损坏或格式无效") from exc
+
+    with zf:
+        total_declared = 0
+        img_entries: list[tuple[zipfile.ZipInfo, str, str, str]] = []  # (info, dir_key, stem_low, ext)
+        txt_by_dir_stem: dict[tuple[str, str], zipfile.ZipInfo] = {}
+        txt_by_stem: dict[str, zipfile.ZipInfo] = {}
+        skipped = 0
+
+        # Pass 1: strictly validate ALL entries before writing anything
+        for info in zf.infolist():
+            raw_name = info.filename
+            # Reject symlinks
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"压缩包包含符号链接，已拒绝：{raw_name[:60]}")
+            clean = _validate_zip_entry_name(raw_name)
+            if info.is_dir() or not clean:
+                continue
+            parts = clean.split("/")
+            # Skip __MACOSX metadata and dotfiles
+            if "__MACOSX" in parts or any(p.startswith(".") for p in parts):
+                skipped += 1
+                continue
+            if info.file_size < 0:
+                raise ValueError("压缩包条目大小异常")
+            total_declared += info.file_size
+            if total_declared > MAX_ZIP_UNCOMPRESSED:
+                raise ValueError("压缩包解压总大小超过 2 GB 限制")
+
+            base = parts[-1]
+            dir_key = "/".join(parts[:-1]).lower()
+            stem, ext = os.path.splitext(base)
+            ext_low = ext.lower()
+            if ext_low in IMAGE_EXTS:
+                if info.file_size > MAX_SINGLE_IMG_BYTES:
+                    raise ValueError(f"单张图片超过 {MAX_SINGLE_IMG_BYTES // (1024 * 1024)} MB 限制：{base[:60]}")
+                img_entries.append((info, dir_key, stem.lower(), ext_low))
+            elif ext_low == ".txt":
+                if info.file_size <= MAX_CAPTION_BYTES:
+                    txt_by_dir_stem[(dir_key, stem.lower())] = info
+                    txt_by_stem.setdefault(stem.lower(), info)
+            else:
+                skipped += 1
+
+        if not img_entries:
+            raise ValueError("压缩包中未找到支持的 PNG / JPG / WEBP 图片")
+        if cur_count + len(img_entries) > MAX_DATASET_IMAGES:
+            raise ValueError(f"图片总数将超过上限 {MAX_DATASET_IMAGES} 张（当前 {cur_count} + 新增 {len(img_entries)}）")
+
+        img_entries.sort(key=lambda t: _image_sort_key(os.path.basename(t[0].filename)))
+
+        # Pass 2: stream-extract with real byte accounting (guards spoofed headers)
+        next_idx = _next_image_index(ds_dir)
+        actual_total = 0
+        added: list[dict[str, Any]] = []
+        captioned = 0
+
+        for info, dir_key, stem_low, ext_low in img_entries:
+            buf = bytearray()
+            with zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(256 * 1024)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    actual_total += len(chunk)
+                    if len(buf) > MAX_SINGLE_IMG_BYTES:
+                        raise ValueError("单张图片实际解压大小超过限制")
+                    if actual_total > MAX_ZIP_UNCOMPRESSED:
+                        raise ValueError("压缩包实际解压总大小超过 2 GB 限制")
+            raw = bytes(buf)
+            magic_ext = _detect_image_ext(raw)
+            if not magic_ext:
+                skipped += 1
+                continue
+            final_ext = magic_ext or ext_low
+            out_name = f"{next_idx:03d}{final_ext}"
+            out_path = os.path.join(ds_dir, out_name)
+            while os.path.exists(out_path):
+                next_idx += 1
+                out_name = f"{next_idx:03d}{final_ext}"
+                out_path = os.path.join(ds_dir, out_name)
+            next_idx += 1
+
+            with open(out_path, "wb") as dst:
+                dst.write(raw)
+
+            cap_text = ""
+            txt_info = txt_by_dir_stem.get((dir_key, stem_low)) or txt_by_stem.get(stem_low)
+            if txt_info is not None:
+                with zf.open(txt_info, "r") as tsrc:
+                    traw = tsrc.read(MAX_CAPTION_BYTES + 1)
+                actual_total += len(traw)
+                if actual_total > MAX_ZIP_UNCOMPRESSED:
+                    raise ValueError("压缩包实际解压总大小超过 2 GB 限制")
+                cap_text = traw[:MAX_CAPTION_BYTES].decode("utf-8", errors="replace").replace("\x00", "").strip()
+                if cap_text:
+                    _write_caption_text(out_path, cap_text)
+                    captioned += 1
+
+            added.append({"filename": out_name, "size_bytes": len(raw), "has_caption": bool(cap_text)})
+
+        if not added:
+            raise ValueError("压缩包中的图片文件格式校验未通过（仅支持真实 PNG / JPG / WEBP）")
+        return {"added_count": len(added), "captioned_count": captioned, "skipped_count": skipped, "added": added}
+
+
+def _train_snapshot() -> dict[str, Any]:
+    with TRAIN_LOCK:
+        snap = dict(TRAIN_STATE)
+        snap["loss_history"] = list(TRAIN_STATE.get("loss_history", []))
+        snap["log_tail"] = list(TRAIN_STATE.get("log_tail", []))
+    return snap
+
+
+def _train_update(**fields: Any) -> None:
+    with TRAIN_LOCK:
+        TRAIN_STATE.update(fields)
+
+
+def _train_append_log(line: str, is_tqdm: bool = False) -> None:
+    clean = _strip_ansi(line).strip()
+    if not clean:
+        return
+    with TRAIN_LOCK:
+        tail: list[str] = TRAIN_STATE["log_tail"]
+        if is_tqdm and tail and ("%|" in tail[-1] or "caption [" in tail[-1] or "latent [" in tail[-1]):
+            tail[-1] = clean[:400]
+        else:
+            tail.append(clean[:400])
+            if len(tail) > 80:
+                del tail[:-80]
+
+
+def _train_record_loss(step: int, loss: float) -> None:
+    with TRAIN_LOCK:
+        hist: list[dict[str, Any]] = TRAIN_STATE["loss_history"]
+        pt = {"step": int(step), "loss": round(float(loss), 6)}
+        if hist and hist[-1]["step"] == pt["step"]:
+            hist[-1] = pt
+        else:
+            hist.append(pt)
+        if len(hist) > 200:
+            # Keep first, every second point, and latest
+            TRAIN_STATE["loss_history"] = [hist[0]] + hist[1:-1:2] + [hist[-1]]
+
+
+def _train_is_job_active(job_id: str) -> bool:
+    with TRAIN_LOCK:
+        return bool(TRAIN_STATE.get("running") and TRAIN_STATE.get("job_id") == job_id)
+
+
+def _free_comfy_vram(comfy_url: str | None = None) -> None:
+    url = f"{(comfy_url or COMFY_URL).rstrip('/')}/free"
+    payload = json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            resp.read(1024)
+        _train_append_log("[ComfyUI] 已请求释放显存 (/free)")
+    except Exception as exc:
+        _train_append_log(f"[ComfyUI] /free 跳过（{str(exc)[:100]}）")
+
+
+def _kill_proc_group(proc: subprocess.Popen[bytes], grace_sec: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.15)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _stop_active_train() -> dict[str, Any]:
+    global TRAIN_PROC
+    with TRAIN_LOCK:
+        if not TRAIN_STATE.get("running"):
+            return {"ok": True, "stopped": False, "message": "当前没有正在运行的训练任务"}
+        TRAIN_STATE["stop_requested"] = True
+        TRAIN_STATE["phase"] = "stopping"
+        proc = TRAIN_PROC
+    _train_append_log("[系统] 收到停止请求，正在结束训练进程...")
+    if proc is not None:
+        threading.Thread(target=_kill_proc_group, args=(proc, 5.0), daemon=True).start()
+    return {"ok": True, "stopped": True}
+
+
+def _find_exported_safetensors(runs_dir: str, run_name: str, parsed_path: str | None) -> str | None:
+    if parsed_path and os.path.isfile(parsed_path):
+        return parsed_path
+    run_root = os.path.join(runs_dir, run_name)
+    for base in (os.path.join(run_root, "export"), run_root):
+        if not os.path.isdir(base):
+            continue
+        candidates: list[tuple[float, str]] = []
+        for root, _, files in os.walk(base):
+            for name in files:
+                if name.lower().endswith("-comfy.safetensors"):
+                    fp = os.path.join(root, name)
+                    try:
+                        candidates.append((os.path.getmtime(fp), fp))
+                    except OSError:
+                        pass
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+    # Secondary fallback: any safetensors under export/
+    exp_dir = os.path.join(run_root, "export")
+    if os.path.isdir(exp_dir):
+        candidates = []
+        for name in os.listdir(exp_dir):
+            if name.lower().endswith(".safetensors"):
+                fp = os.path.join(exp_dir, name)
+                if os.path.isfile(fp):
+                    candidates.append((os.path.getmtime(fp), fp))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+    return None
+
+
+def _run_km_step(phase: str, cmd: list[str], cwd: str) -> tuple[int, str | None]:
+    global TRAIN_PROC
+    with TRAIN_LOCK:
+        if TRAIN_STATE.get("stop_requested"):
+            return (-1, None)
+        TRAIN_STATE["phase"] = phase
+        TRAIN_STATE["speed"] = ""
+        TRAIN_STATE["eta"] = ""
+    _train_append_log(f"[{phase}] 启动：{' '.join(os.path.basename(c) if i == 0 else c[:80] for i, c in enumerate(cmd))}")
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env=env,
+    )
+    with TRAIN_LOCK:
+        TRAIN_PROC = proc
+
+    exported_path: str | None = None
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += decoder.decode(chunk)
+            parts = re.split(r"[\r\n]+", buf)
+            buf = parts.pop()
+            for raw_line in parts:
+                parsed = parse_train_log_line(raw_line)
+                clean = parsed.get("clean", "")
+                if not clean:
+                    continue
+                kind = parsed.get("kind")
+                is_tqdm = kind in ("progress", "caption_progress", "latent_progress")
+                _train_append_log(clean, is_tqdm=is_tqdm)
+                if parsed.get("exported_path"):
+                    exported_path = parsed["exported_path"]
+                if kind == "progress":
+                    updates: dict[str, Any] = {
+                        "step": parsed["step"],
+                        "total_steps": parsed["total_steps"],
+                        "pct": parsed["pct"],
+                        "elapsed": parsed.get("elapsed", ""),
+                        "eta": parsed.get("eta", ""),
+                        "speed": parsed.get("speed", ""),
+                    }
+                    if "loss" in parsed:
+                        updates["loss"] = parsed["loss"]
+                        _train_record_loss(parsed["step"], parsed["loss"])
+                    if "lr" in parsed:
+                        updates["lr"] = parsed["lr"]
+                    if "grad_norm" in parsed:
+                        updates["grad_norm"] = parsed["grad_norm"]
+                    _train_update(**updates)
+                elif kind == "train_state":
+                    updates = {}
+                    if "step" in parsed:
+                        updates["step"] = parsed["step"]
+                    if "loss" in parsed:
+                        updates["loss"] = parsed["loss"]
+                        _train_record_loss(parsed.get("step", 0), parsed["loss"])
+                    if "lr" in parsed:
+                        updates["lr"] = parsed["lr"]
+                    if updates:
+                        _train_update(**updates)
+                elif kind in ("caption_progress", "latent_progress"):
+                    if parsed.get("speed"):
+                        _train_update(speed=parsed["speed"])
+        tail_txt = buf + decoder.decode(b"", final=True)
+        for raw_line in re.split(r"[\r\n]+", tail_txt):
+            parsed = parse_train_log_line(raw_line)
+            if parsed.get("clean"):
+                _train_append_log(parsed["clean"])
+            if parsed.get("exported_path"):
+                exported_path = parsed["exported_path"]
+        rc = proc.wait()
+    finally:
+        with TRAIN_LOCK:
+            if TRAIN_PROC is proc:
+                TRAIN_PROC = None
+    return rc, exported_path
+
+
+def _atomic_copy_file(src: str, dst: str) -> int:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    part = dst + ".part"
+    try:
+        with open(src, "rb") as fsrc, open(part, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst, length=1024 * 1024)
+            fdst.flush()
+            try:
+                os.fsync(fdst.fileno())
+            except OSError:
+                pass
+        os.replace(part, dst)
+        return os.path.getsize(dst)
+    except Exception:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        raise
+
+
+def _train_worker(
+    job_id: str,
+    job_dir: str,
+    out_filename: str,
+    overwrite: bool,
+    run_name: str,
+    data_py: str,
+    train_py: str,
+    te_path: str,
+    vae_path: str,
+    total_steps: int,
+    params: dict[str, Any],
+) -> None:
+    paths = _job_paths(job_dir)
+    loras_dir = os.path.join(COMFY_DIR, "models", "loras")
+    target_lora = os.path.join(loras_dir, out_filename)
+    try:
+        _train_update(phase="freeing_vram")
+        _free_comfy_vram()
+
+        if _train_snapshot().get("stop_requested"):
+            raise InterruptedError("已手动停止训练")
+
+        te_kwargs = json.dumps({"path": te_path, "device": "cuda", "plan": {"memory": "offload", "dtype": "bf16"}})
+        rc, _ = _run_km_step(
+            "cache_text",
+            [KM_KOGINE, "run", "scripts/data/cache_text.py", "--config", data_py, "--set", f"TEXT_ENCODER_KWARGS={te_kwargs}"],
+            KM_REPO,
+        )
+        if _train_snapshot().get("stop_requested"):
+            raise InterruptedError("已手动停止训练")
+        if rc != 0:
+            raise RuntimeError(f"文本特征缓存失败（退出码 {rc}）")
+
+        vae_kwargs = json.dumps({"path": vae_path, "device": "cuda"})
+        rc, _ = _run_km_step(
+            "cache_latents",
+            [KM_KOGINE, "run", "scripts/data/cache_latents.py", "--config", data_py, "--set", f"IMAGE_ENCODER_KWARGS={vae_kwargs}"],
+            KM_REPO,
+        )
+        if _train_snapshot().get("stop_requested"):
+            raise InterruptedError("已手动停止训练")
+        if rc != 0:
+            raise RuntimeError(f"Latent 缓存失败（退出码 {rc}）")
+
+        rc, exported_path = _run_km_step(
+            "training",
+            [KM_KOGINE, "run", "scripts/train/moss.py", "--config", train_py],
+            KM_REPO,
+        )
+        if _train_snapshot().get("stop_requested"):
+            raise InterruptedError("已手动停止训练")
+        if rc != 0:
+            raise RuntimeError(f"模型训练失败（退出码 {rc}）")
+
+        _train_update(phase="exporting")
+        found = _find_exported_safetensors(paths["runs"], run_name, exported_path)
+        if not found:
+            raise RuntimeError("训练已完成，但未找到导出的 .safetensors 文件")
+
+        if os.path.exists(target_lora) and not overwrite:
+            raise RuntimeError(f"目标文件已存在：{out_filename}（未勾选允许覆盖）")
+
+        copied_size = _atomic_copy_file(found, target_lora)
+        _train_append_log(f"[导出] 已复制至 models/loras/{out_filename} ({copied_size / (1024 * 1024):.1f} MB)")
+
+        meta = _read_job_meta(job_dir)
+        meta["last_params"] = params
+        meta["last_exported"] = out_filename
+        meta["last_exported_at"] = int(time.time())
+        _write_job_meta(job_dir, meta)
+
+        _train_update(
+            running=False,
+            phase="done",
+            step=total_steps,
+            total_steps=total_steps,
+            pct=100,
+            exported_file=out_filename,
+            exported_size=copied_size,
+            exported_path=target_lora,
+            error=None,
+            finished_at=time.time(),
+        )
+    except InterruptedError:
+        _train_append_log("[系统] 训练已停止")
+        _train_update(running=False, phase="stopped", error="已手动停止训练", finished_at=time.time())
+    except Exception as exc:
+        msg = str(exc)[:400] or "训练失败"
+        _train_append_log(f"[错误] {msg}")
+        _train_update(running=False, phase="error", error=msg, finished_at=time.time())
+
+
+def _train_info_payload() -> dict[str, Any]:
+    models = discover_train_models()
+    km_repo_ok = os.path.isdir(KM_REPO)
+    km_kogine_ok = (os.path.isfile(KM_KOGINE) and os.access(KM_KOGINE, os.X_OK)) or bool(shutil.which(KM_KOGINE))
+    km_python_ok = (os.path.isfile(KM_PYTHON) and os.access(KM_PYTHON, os.X_OK)) or bool(shutil.which(KM_PYTHON))
+
+    jobs: list[dict[str, Any]] = []
+    if os.path.isdir(TRAIN_DIR):
+        for entry in sorted(os.listdir(TRAIN_DIR)):
+            if not JOB_ID_RE.match(entry):
+                continue
+            jdir = os.path.join(TRAIN_DIR, entry)
+            if not os.path.isdir(jdir):
+                continue
+            paths = _job_paths(jdir)
+            imgs = _list_job_images(paths["images"])
+            meta = _read_job_meta(jdir)
+            jobs.append({
+                "job_id": entry,
+                "image_count": len(imgs),
+                "captioned_count": sum(1 for x in imgs if x["caption"]),
+                "caption_mode": meta.get("caption_mode", "nl"),
+                "trigger_word": meta.get("trigger_word", ""),
+                "images_mb": round(_dir_size_bytes(paths["images"]) / (1024 * 1024), 2),
+                "cache_mb": round(_dir_size_bytes(paths["cache"]) / (1024 * 1024), 2),
+                "runs_mb": round(_dir_size_bytes(paths["runs"]) / (1024 * 1024), 2),
+                "last_exported": meta.get("last_exported"),
+            })
+
+    snap = _train_snapshot()
+    return {
+        "ok": True,
+        "km_repo_ok": km_repo_ok,
+        "km_kogine_ok": km_kogine_ok,
+        "km_python_ok": km_python_ok,
+        "models_ok": models["ready"],
+        "models": {
+            "transformer": models["transformer"],
+            "text_encoder": models["text_encoder"],
+            "vae": models["vae"],
+            "missing": models["missing"],
+        },
+        "detected_fused_qkv": models["detected_fused_qkv"],
+        "disk_free_gb": _disk_free_gb(TRAIN_DIR if os.path.exists(TRAIN_DIR) else COMFY_DIR),
+        "jobs": jobs,
+        "active": {
+            "running": snap["running"],
+            "phase": snap["phase"],
+            "job_id": snap["job_id"],
+            "out_name": snap["out_name"],
+            "step": snap["step"],
+            "total_steps": snap["total_steps"],
+            "pct": snap["pct"],
+            "exported_file": snap["exported_file"],
+        },
+    }
+
+
+def _train_job_payload(job_id: str) -> dict[str, Any]:
+    jdir = _train_job_dir(job_id, must_exist=True)
+    paths = _job_paths(jdir)
+    images = _list_job_images(paths["images"])
+    meta = _read_job_meta(jdir)
+    return {
+        "ok": True,
+        "job_id": sanitize_job_id(job_id),
+        "meta": meta,
+        "images": images,
+        "image_count": len(images),
+        "captioned_count": sum(1 for x in images if x["caption"]),
+        "cache_mb": round(_dir_size_bytes(paths["cache"]) / (1024 * 1024), 2),
+        "runs_mb": round(_dir_size_bytes(paths["runs"]) / (1024 * 1024), 2),
+        "recommended": compute_recommended_params(len(images)),
+        "disk_free_gb": _disk_free_gb(jdir),
+    }
+
+
+def _move_dataset_image(ds_dir: str, filename: str, direction: str) -> list[dict[str, Any]]:
+    images = _list_job_images(ds_dir)
+    names = [x["filename"] for x in images]
+    if filename not in names:
+        raise ValueError("未找到指定图片")
+    idx = names.index(filename)
+    if direction == "up":
+        target_idx = idx - 1
+    elif direction == "down":
+        target_idx = idx + 1
+    else:
+        raise ValueError("direction 仅支持 up 或 down")
+    if target_idx < 0 or target_idx >= len(names):
+        return images
+
+    f1, f2 = names[idx], names[target_idx]
+    p1 = os.path.join(ds_dir, f1)
+    p2 = os.path.join(ds_dir, f2)
+    s1, e1 = os.path.splitext(f1)
+    s2, e2 = os.path.splitext(f2)
+
+    # Swap leading numeric prefixes while preserving each file's actual extension
+    m1, m2 = _NUM_PREFIX_RE.match(s1), _NUM_PREFIX_RE.match(s2)
+    if m1 and m2:
+        new_f1 = f"{m2.group(1)}{e1}"
+        new_f2 = f"{m1.group(1)}{e2}"
+    else:
+        idx1, idx2 = idx + 1, target_idx + 1
+        new_f1 = f"{idx2:03d}{e1}"
+        new_f2 = f"{idx1:03d}{e2}"
+
+    t1 = os.path.join(ds_dir, f".swap_{secrets.token_hex(4)}{e1}")
+    t2 = os.path.join(ds_dir, f".swap_{secrets.token_hex(4)}{e2}")
+    c1 = os.path.join(ds_dir, s1 + ".txt")
+    c2 = os.path.join(ds_dir, s2 + ".txt")
+    tc1 = os.path.splitext(t1)[0] + ".txt"
+    tc2 = os.path.splitext(t2)[0] + ".txt"
+    has_c1, has_c2 = os.path.isfile(c1), os.path.isfile(c2)
+
+    os.replace(p1, t1)
+    os.replace(p2, t2)
+    if has_c1:
+        os.replace(c1, tc1)
+    if has_c2:
+        os.replace(c2, tc2)
+
+    os.replace(t1, os.path.join(ds_dir, new_f1))
+    os.replace(t2, os.path.join(ds_dir, new_f2))
+    if has_c1:
+        os.replace(tc1, os.path.join(ds_dir, os.path.splitext(new_f1)[0] + ".txt"))
+    if has_c2:
+        os.replace(tc2, os.path.join(ds_dir, os.path.splitext(new_f2)[0] + ".txt"))
+
+    return _list_job_images(ds_dir)
+
+
+# ---------------------------------------------------------------------------
 # HTML pages
 # ---------------------------------------------------------------------------
 
@@ -1090,7 +2336,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v4 · 登录</title>
+<title>Latent Mini v5 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -1109,7 +2355,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v4</span></div>
+  <div class="brand">Latent Mini <span class="ver">v5</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -1137,7 +2383,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v4</title>
+<title>Latent Mini v5</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -1152,8 +2398,8 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.4
 .dot.ok{background:var(--ok);box-shadow:0 0 8px rgba(34,197,94,.6)}
 .dot.warn{background:var(--warn)}
 .nopass{margin-bottom:10px;padding:6px 10px;border-radius:99px;font-size:11px;text-align:center;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d}
-.view-switch{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:5px;margin-bottom:12px}
-.vbtn{border:none;background:transparent;color:var(--mut);font-weight:700;font-size:14px;min-height:40px;border-radius:10px;cursor:pointer}
+.view-switch{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:5px;margin-bottom:12px}
+.vbtn{border:none;background:transparent;color:var(--mut);font-weight:700;font-size:13px;min-height:40px;border-radius:10px;cursor:pointer;white-space:nowrap;padding:0 4px}
 .vbtn.active{background:rgba(124,140,255,.22);color:#fff}
 .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px}
 .seg,.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -1227,12 +2473,40 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 .empty{color:var(--mut);font-size:13px;text-align:center;padding:16px 0}
 .hidden{display:none!important}
 @media(max-width:420px){.tabs{gap:5px}.tab{padding:9px 6px}.tab-t{font-size:12px}.plaza-grid{grid-template-columns:1fr}}
+.tr-row{display:flex;gap:7px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.tr-row>select,.tr-row>input[type=text]{flex:1;min-width:140px}
+.tr-img-card{display:flex;gap:10px;padding:10px;background:var(--card2);border:1px solid var(--line);border-radius:12px;margin-top:8px;align-items:flex-start}
+.tr-thumb-wrap{width:76px;flex-shrink:0;position:relative}
+.tr-thumb{width:76px;height:76px;object-fit:cover;border-radius:9px;border:1px solid var(--line);display:block;background:#090b10}
+.tr-idx{position:absolute;left:4px;top:4px;font-size:10px;font-weight:700;padding:1px 6px;border-radius:99px;background:rgba(11,13,18,.82);color:#e4e8ff;border:1px solid rgba(255,255,255,.15)}
+.tr-img-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.tr-img-hd{display:flex;justify-content:space-between;align-items:center;gap:4px}
+.tr-fname{font-size:11px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tr-img-acts{display:flex;gap:4px;flex-shrink:0}
+.tr-img-acts button{min-width:32px;min-height:30px;padding:0 7px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--txt);font-size:12px;cursor:pointer}
+.tr-img-acts button.del{color:#fecaca;border-color:rgba(239,68,68,.35)}
+.tr-cap{min-height:58px!important;font-size:13px;padding:7px 9px!important;line-height:1.35}
+.tr-rec-bar{padding:9px 11px;border-radius:10px;background:rgba(124,140,255,.1);border:1px solid rgba(124,140,255,.3);font-size:12px;color:#d7deff;margin-top:8px;line-height:1.5}
+.tr-stats{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-top:9px}
+.tr-stat{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:7px 10px}
+.tr-stat-k{font-size:11px;color:var(--mut)}
+.tr-stat-v{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.tr-svg-wrap{margin-top:10px;background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px}
+.tr-log{background:#080a0f;border:1px solid var(--line);border-radius:10px;padding:9px;font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#b8c4de;max-height:210px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;margin-top:8px}
+.tr-done{margin-top:10px;padding:12px;border-radius:12px;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.42);color:#dcfce7}
+.tr-btn-row{display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:10px}
+.tr-stop-btn{min-height:50px;padding:0 18px;border:1px solid rgba(239,68,68,.55);border-radius:var(--r);background:rgba(239,68,68,.16);color:#fecaca;font-size:15px;font-weight:700;cursor:pointer}
+.tr-stop-btn:disabled{opacity:.4;cursor:not-allowed}
+.chk-row{display:flex;align-items:center;gap:8px;font-size:13px;color:#cfd7ec;margin-top:8px;cursor:pointer}
+.chk-row input{width:18px;height:18px;accent-color:var(--acc)}
+@media(max-width:420px){.vbtn{font-size:12px}.tr-stats{grid-template-columns:repeat(2,1fr)}}
+
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v4</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -1241,8 +2515,9 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
   <div class="nopass __NOPASS_CLS__" id="nopassHint">当前未设密码（启动加 MINI_PASS=你的密码）</div>
 
   <div class="view-switch">
-    <button class="vbtn active" id="vbtnGen" type="button">🎨 生图工作台</button>
+    <button class="vbtn active" id="vbtnGen" type="button">🎨 生图</button>
     <button class="vbtn" id="vbtnLora" type="button">🧩 LoRA 广场</button>
+    <button class="vbtn" id="vbtnTrain" type="button">🧪 训 LoRA</button>
   </div>
 
   <div id="viewGen">
@@ -1291,6 +2566,13 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
         <div class="lbl" style="margin-top:10px;margin-bottom:0">加速 LoRA 强度 <span class="sub" id="accelCtrlSub">未启用</span></div>
         <div class="range-row"><input type="range" id="accelStr" min="0" max="1.5" step="0.05" value="1.0"><span class="range-val" id="accelStrVal">1.00</span></div>
       </div>
+    </section>
+    <section class="card hidden" id="mossLoraCard">
+      <div class="accel-hd">
+        <div><div style="font-weight:700;font-size:14px">🧩 额外 / 自训 LoRA</div><div style="font-size:12px;color:var(--mut)">默认不挂载，支持与加速 LoRA 叠加</div></div>
+      </div>
+      <div class="field" style="margin-top:8px"><select id="mossCustomLora"><option value="">不挂载</option></select></div>
+      <div class="range-row"><span style="font-size:12px;color:var(--mut)">LoRA 强度</span><input type="range" id="mossCustomLoraStr" min="0" max="1.5" step="0.05" value="0.8"><span class="range-val" id="mossCustomLoraStrVal">0.80</span></div>
     </section>
     <section class="card hidden" id="qwenAccelCard">
       <div class="accel-hd">
@@ -1383,6 +2665,113 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <div id="installedList"></div>
     </section>
   </div>
+
+  <div id="viewTrain" class="hidden">
+    <div class="msg" id="trMsg"></div>
+
+    <section class="card">
+      <div class="lbl">① 环境与任务 <button class="btn-sm" id="trRefreshBtn" type="button" style="min-height:30px;padding:0 10px;font-size:12px">刷新</button></div>
+      <div class="badges" style="margin-top:2px">
+        <span class="badge" id="trBdgRepo">Trainer --</span>
+        <span class="badge" id="trBdgModel">模型 --</span>
+        <span class="badge" id="trBdgDisk">硬盘 --</span>
+        <span class="badge" id="trBdgQkv">QKV --</span>
+      </div>
+      <div class="tr-row">
+        <select id="trJobSel"><option value="">-- 选择或新建数据集 --</option></select>
+        <button class="btn-sm" id="trCleanBtn" type="button">清理缓存</button>
+        <button class="btn-sm" id="trDelJobBtn" type="button">删除任务</button>
+      </div>
+      <div class="tr-row">
+        <input type="text" id="trNewJobId" placeholder="新建任务名（字母/数字/_/-，如 my_style）" maxlength="40">
+        <button class="btn-sm pri" id="trCreateJobBtn" type="button">新建</button>
+      </div>
+      <div class="tip soft" id="trJobInfoTip" style="margin-top:8px"></div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">② 传图与排序 <span class="sub" id="trImgCount">已上传 0 张</span></div>
+      <div class="ref-row" style="margin-top:4px">
+        <label class="file-btn">多选图片上传<input type="file" id="trImgInput" accept="image/png,image/jpeg,image/webp" multiple></label>
+        <label class="file-btn">上传 .zip 压缩包<input type="file" id="trZipInput" accept=".zip,application/zip"></label>
+      </div>
+      <div style="font-size:12px;color:var(--mut);margin-top:6px">支持单次最多 300 张 PNG/JPG/WEBP；.zip 内同名 .txt 会自动导入标注。</div>
+      <div id="trUpProgWrap" class="hidden" style="margin-top:8px">
+        <div class="prog"><div class="prog-bar" id="trUpProgBar"></div></div>
+        <div style="font-size:12px;color:var(--mut);margin-top:4px" id="trUpProgTxt">上传中 0%</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">③ 标注文案 <span class="sub" id="trCapCount">已标注 0/0</span></div>
+      <div class="seg" style="margin-top:4px">
+        <button type="button" id="trModeNl" class="active">自然语言</button>
+        <button type="button" id="trModeTags">Tag 标签</button>
+      </div>
+      <div class="tr-row">
+        <input type="text" id="trTrigger" placeholder="触发词（例如 sks_style）">
+        <button class="btn-sm" id="trPrependBtn" type="button">加到开头</button>
+        <button class="btn-sm" id="trFillEmptyBtn" type="button">批量填空白</button>
+      </div>
+      <button class="btn-sm pri" id="trSaveCapBtn" type="button" style="width:100%;margin-top:8px;min-height:40px">保存全部标注</button>
+      <div id="trImgList" style="margin-top:6px"></div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">④ 参数与开训 <span class="mode-pill on" id="trRecPill">自动推荐</span></div>
+      <div class="field" style="margin-top:4px">
+        <label>输出 LoRA 名称（保存至 models/loras/）</label>
+        <input type="text" id="trOutName" placeholder="例如 my_moss_style">
+      </div>
+      <label class="chk-row"><input type="checkbox" id="trOverwrite"> 允许覆盖同名 .safetensors 文件</label>
+      <div class="seg" style="margin-top:10px">
+        <button type="button" id="trParamAuto" class="active">默认推荐</button>
+        <button type="button" id="trParamManual">手动调参</button>
+      </div>
+      <div class="tr-rec-bar" id="trRecSummary">请先选择或创建数据集并上传图片</div>
+      <div id="trManualWrap" class="hidden" style="margin-top:8px">
+        <div class="grid2" style="margin-top:0">
+          <div class="field" style="margin-top:0"><label>Steps 步数</label><input type="number" id="trSteps" min="1" max="10000" value="1200"></div>
+          <div class="field" style="margin-top:0"><label>Warmup 预热</label><input type="number" id="trWarmup" min="0" max="1000" value="100"></div>
+          <div class="field" style="margin-top:0"><label>Dim / Rank</label><input type="number" id="trDim" min="4" max="256" value="32"></div>
+          <div class="field" style="margin-top:0"><label>Alpha</label><input type="number" id="trAlpha" min="1" max="256" value="32"></div>
+          <div class="field" style="margin-top:0"><label>LR 学习率</label><input type="text" id="trLr" value="0.0001"></div>
+          <div class="field" style="margin-top:0"><label>分辨率</label><select id="trRes"><option value="512">512</option><option value="768">768</option><option value="1024" selected>1024</option></select></div>
+          <div class="field" style="margin-top:0"><label>Save Every</label><input type="number" id="trSaveEvery" min="1" max="10000" value="300"></div>
+          <div class="field" style="margin-top:0"><label>算法</label><select id="trAlgo"><option value="lora">lora</option><option value="lokr">lokr</option><option value="loha">loha</option></select></div>
+          <div class="field" style="margin-top:0"><label>SAVE_FUSED_QKV</label><select id="trFused"><option value="auto">auto（自动检测）</option><option value="true">true</option><option value="false">false</option></select></div>
+          <div class="field" style="margin-top:0"><label>Caption Variants</label><input type="number" id="trCapVars" min="1" max="4" value="1"></div>
+        </div>
+        <label class="chk-row"><input type="checkbox" id="trFlip"> 启用水平翻转增强 (FLIP)</label>
+      </div>
+
+      <div class="tr-btn-row">
+        <button class="gen-btn" id="trStartBtn" type="button" style="margin-bottom:0">🚀 开始训练</button>
+        <button class="tr-stop-btn" id="trStopBtn" type="button" disabled>⏹ 停止</button>
+      </div>
+
+      <div id="trStatusWrap" style="margin-top:12px">
+        <div class="lbl" style="margin-bottom:4px">训练进度 <span class="badge" id="trPhaseBdg">空闲</span></div>
+        <div class="prog"><div class="prog-bar" id="trProgBar"></div></div>
+        <div class="tr-stats">
+          <div class="tr-stat"><div class="tr-stat-k">步数</div><div class="tr-stat-v" id="trStStep">0 / 0</div></div>
+          <div class="tr-stat"><div class="tr-stat-k">Loss</div><div class="tr-stat-v" id="trStLoss">--</div></div>
+          <div class="tr-stat"><div class="tr-stat-k">速度</div><div class="tr-stat-v" id="trStSpeed">--</div></div>
+          <div class="tr-stat"><div class="tr-stat-k">剩余 ETA</div><div class="tr-stat-v" id="trStEta">--</div></div>
+        </div>
+        <div class="tr-svg-wrap">
+          <div style="font-size:11px;color:var(--mut);margin-bottom:4px;display:flex;justify-content:space-between"><span>Loss 曲线</span><span id="trLossRange">暂无数据</span></div>
+          <svg id="trLossSvg" viewBox="0 0 320 96" width="100%" height="96" style="display:block"></svg>
+        </div>
+        <div id="trDoneCard" class="tr-done hidden">
+          <div style="font-weight:700;font-size:14px">✅ 训练完成并已自动导入 ComfyUI</div>
+          <div id="trDoneInfo" style="font-size:12px;margin-top:4px;word-break:break-all"></div>
+          <button class="btn-sm pri" id="trTryMossBtn" type="button" style="width:100%;margin-top:10px;min-height:42px;background:rgba(34,197,94,.22);border-color:rgba(34,197,94,.55);color:#ecfdf5">✨ 去 MOSS 生图试用</button>
+        </div>
+        <details style="margin-top:10px"><summary>查看训练日志</summary><pre class="tr-log" id="trLogBox">暂无日志</pre></details>
+      </div>
+    </section>
+  </div>
 </div>
 
 <div class="modal" id="modal">
@@ -1402,6 +2791,8 @@ const state = {
   saved: { anima: { ...DEF.anima }, moss: { ...DEF.moss }, qwen21: { ...DEF.qwen21 } },
   refB64: null, refOutput: null, lastFile: null, modalFile: null, timer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
+  trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
+  trPollTimer: null, trDelJobConfirm: false, trDelJobTimer: null, trLastExported: "",
   authEnabled: /*__AUTH_ENABLED__*/false
 };
 const fmt = v => Number(v).toFixed(2);
@@ -1499,13 +2890,15 @@ function applyQwenAccelToggle(on) {
   }
 }
 function switchView(v) {
-  const isGen = v === "gen";
+  const isGen = v === "gen", isLora = v === "lora", isTrain = v === "train";
   $("vbtnGen").classList.toggle("active", isGen);
-  $("vbtnLora").classList.toggle("active", !isGen);
+  $("vbtnLora").classList.toggle("active", isLora);
+  $("vbtnTrain").classList.toggle("active", isTrain);
   $("viewGen").classList.toggle("hidden", !isGen);
-  $("viewLora").classList.toggle("hidden", isGen);
-  if (!isGen) loadLoras();
-  else stopLoraPoll();
+  $("viewLora").classList.toggle("hidden", !isLora);
+  $("viewTrain").classList.toggle("hidden", !isTrain);
+  if (isLora) loadLoras(); else stopLoraPoll();
+  if (isTrain) { loadTrainInfo(); pollTrainStatus(); } else stopTrainPoll();
 }
 function switchModel(m) {
   if (m === state.model) return;
@@ -1515,6 +2908,7 @@ function switchModel(m) {
   $("tabMoss").classList.toggle("active", m === "moss");
   $("tabQwen").classList.toggle("active", m === "qwen21");
   $("accelCard").classList.toggle("hidden", m !== "moss");
+  $("mossLoraCard").classList.toggle("hidden", m !== "moss");
   $("qwenAccelCard").classList.toggle("hidden", m !== "qwen21");
   if (m === "moss" && $("accelToggle").checked) {
     applyParams({ steps: accelSteps(state.accelMode), cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: (state.saved.moss && state.saved.moss.clip_type) || DEF.moss.clip_type });
@@ -1537,10 +2931,15 @@ function clearRef() {
   syncUI();
 }
 function populateExtraLoras(list) {
-  const sel = $("extraLora"), cur = sel.value;
-  sel.innerHTML = '<option value="">不使用</option>';
-  (list || []).forEach(f => { const o = document.createElement("option"); o.value = f; o.textContent = f; sel.appendChild(o); });
-  if (cur && (list || []).includes(cur)) sel.value = cur;
+  const items = list || [];
+  for (const [id, emptyTxt] of [["extraLora", "不使用"], ["mossCustomLora", "不挂载"]]) {
+    const sel = $(id); if (!sel) continue;
+    const cur = sel.value;
+    sel.innerHTML = "";
+    const opt0 = document.createElement("option"); opt0.value = ""; opt0.textContent = emptyTxt; sel.appendChild(opt0);
+    items.forEach(f => { const o = document.createElement("option"); o.value = f; o.textContent = f; sel.appendChild(o); });
+    if (cur && items.includes(cur)) sel.value = cur;
+  }
 }
 async function loadModels() {
   try {
@@ -1739,9 +3138,445 @@ async function doPlazaSearch() {
   } catch (e) { empty.textContent = "搜索异常：" + e.message; }
 }
 
+// --- Train LoRA JS ---
+const PHASE_LABELS = {
+  idle: ["空闲", ""], freeing_vram: ["释放显存中", "warn"], cache_text: ["缓存文本特征", "warn"],
+  cache_latents: ["缓存 Latent", "warn"], training: ["训练中", "warn"], exporting: ["导出 LoRA", "warn"],
+  stopping: ["停止中", "warn"], stopped: ["已停止", "err"], done: ["已完成", "ok"], error: ["失败", "err"]
+};
+const showTrMsg = (txt, kind = "err") => { const el = $("trMsg"); el.className = txt ? "msg " + kind : "msg"; el.textContent = txt; };
+function stopTrainPoll() { if (state.trPollTimer) { clearInterval(state.trPollTimer); state.trPollTimer = null; } }
+function startTrainPoll() { if (!state.trPollTimer) state.trPollTimer = setInterval(pollTrainStatus, 2000); }
+function setTrCaptionMode(m) {
+  state.trCaptionMode = m === "tags" ? "tags" : "nl";
+  $("trModeNl").classList.toggle("active", state.trCaptionMode === "nl");
+  $("trModeTags").classList.toggle("active", state.trCaptionMode === "tags");
+}
+function setTrParamMode(m) {
+  state.trParamMode = m === "manual" ? "manual" : "auto";
+  $("trParamAuto").classList.toggle("active", state.trParamMode === "auto");
+  $("trParamManual").classList.toggle("active", state.trParamMode === "manual");
+  $("trManualWrap").classList.toggle("hidden", state.trParamMode !== "manual");
+  $("trRecPill").textContent = state.trParamMode === "auto" ? "自动推荐" : "手动调参";
+  $("trRecPill").classList.toggle("on", state.trParamMode === "auto");
+}
+function fillRecParams(rec) {
+  if (!rec) return;
+  state.trRecommended = rec;
+  $("trSteps").value = rec.steps;
+  $("trWarmup").value = rec.warmup;
+  $("trDim").value = rec.dim;
+  $("trAlpha").value = rec.alpha;
+  $("trLr").value = rec.lr;
+  $("trRes").value = String(rec.resolution || 1024);
+  $("trSaveEvery").value = rec.save_every;
+  $("trAlgo").value = rec.algo || "lora";
+  $("trFlip").checked = !!rec.flip;
+  $("trCapVars").value = rec.caption_variants || 1;
+  $("trFused").value = rec.fused_qkv || "auto";
+  const n = rec.n_images || state.trImages.length || 0;
+  $("trRecSummary").textContent = n > 0
+    ? ("已按 " + n + " 张图自动填好：" + rec.steps + " 步 · rank " + rec.dim + " / alpha " + rec.alpha + " · lr " + rec.lr + " · " + rec.resolution + "px · warmup " + rec.warmup + " · 每 " + rec.save_every + " 步保存 · " + (rec.algo || "lora"))
+    : "请先选择或创建数据集并上传图片";
+}
+function collectCaptionsFromDom() {
+  return state.trImages.map(it => ({ file: it.filename, caption: it.caption || "" }));
+}
+function renderTrainImages() {
+  const imgs = state.trImages || [];
+  $("trImgCount").textContent = "已上传 " + imgs.length + " 张";
+  const capCnt = imgs.filter(x => (x.caption || "").trim()).length;
+  $("trCapCount").textContent = "已标注 " + capCnt + "/" + imgs.length;
+  const box = $("trImgList"); box.innerHTML = "";
+  if (!imgs.length) {
+    const e = document.createElement("div"); e.className = "empty"; e.textContent = "当前数据集暂无图片，点击上方按钮上传";
+    box.appendChild(e); return;
+  }
+  imgs.forEach((it, idx) => {
+    const card = document.createElement("div"); card.className = "tr-img-card";
+    const tw = document.createElement("div"); tw.className = "tr-thumb-wrap";
+    const im = document.createElement("img"); im.className = "tr-thumb"; im.loading = "lazy"; im.alt = it.filename;
+    im.src = "/train/thumb?job=" + encodeURIComponent(state.trJobId) + "&file=" + encodeURIComponent(it.filename) + "&t=" + (it._t || 0);
+    const ix = document.createElement("span"); ix.className = "tr-idx"; ix.textContent = "#" + String(idx + 1).padStart(2, "0");
+    tw.appendChild(im); tw.appendChild(ix);
+    const main = document.createElement("div"); main.className = "tr-img-main";
+    const hd = document.createElement("div"); hd.className = "tr-img-hd";
+    const fn = document.createElement("span"); fn.className = "tr-fname"; fn.textContent = it.filename + " · " + fmtSize(it.size_bytes);
+    const acts = document.createElement("div"); acts.className = "tr-img-acts";
+    const up = document.createElement("button"); up.type = "button"; up.textContent = "↑"; up.disabled = idx === 0;
+    up.onclick = () => moveTrainImg(it.filename, "up");
+    const dn = document.createElement("button"); dn.type = "button"; dn.textContent = "↓"; dn.disabled = idx === imgs.length - 1;
+    dn.onclick = () => moveTrainImg(it.filename, "down");
+    const dl = document.createElement("button"); dl.type = "button"; dl.className = "del"; dl.textContent = "✕";
+    dl.onclick = () => deleteTrainImg(it.filename);
+    acts.appendChild(up); acts.appendChild(dn); acts.appendChild(dl);
+    hd.appendChild(fn); hd.appendChild(acts);
+    const ta = document.createElement("textarea"); ta.className = "tr-cap"; ta.placeholder = "输入这张图的描述/标注...";
+    ta.value = it.caption || "";
+    ta.oninput = () => {
+      it.caption = ta.value;
+      const c2 = state.trImages.filter(x => (x.caption || "").trim()).length;
+      $("trCapCount").textContent = "已标注 " + c2 + "/" + state.trImages.length;
+    };
+    main.appendChild(hd); main.appendChild(ta);
+    card.appendChild(tw); card.appendChild(main); box.appendChild(card);
+  });
+}
+function renderLossSvg(history) {
+  const svg = $("trLossSvg"), rangeEl = $("trLossRange");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  const NS = "http://www.w3.org/2000/svg";
+  const W = 320, H = 96, PL = 10, PR = 10, PT = 10, PB = 14;
+  const pts = (history || []).filter(p => Number.isFinite(Number(p.loss)));
+  if (!pts.length) { rangeEl.textContent = "暂无数据"; return; }
+  for (const gy of [0, 0.5, 1]) {
+    const ln = document.createElementNS(NS, "line");
+    const y = PT + gy * (H - PT - PB);
+    ln.setAttribute("x1", PL); ln.setAttribute("x2", W - PR); ln.setAttribute("y1", y); ln.setAttribute("y2", y);
+    ln.setAttribute("stroke", "rgba(255,255,255,0.08)"); ln.setAttribute("stroke-width", "1");
+    svg.appendChild(ln);
+  }
+  const losses = pts.map(p => Number(p.loss));
+  const minL = Math.min(...losses), maxL = Math.max(...losses);
+  const span = Math.max(1e-6, maxL - minL);
+  rangeEl.textContent = "min " + minL.toFixed(4) + " / max " + maxL.toFixed(4);
+  const xAt = i => pts.length === 1 ? W / 2 : PL + (i / (pts.length - 1)) * (W - PL - PR);
+  const yAt = l => pts.length === 1 ? H / 2 : PT + (1 - (l - minL) / span) * (H - PT - PB);
+  if (pts.length > 1) {
+    const poly = document.createElementNS(NS, "polyline");
+    poly.setAttribute("fill", "none"); poly.setAttribute("stroke", "#7c8cff"); poly.setAttribute("stroke-width", "2");
+    poly.setAttribute("stroke-linejoin", "round"); poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("points", pts.map((p, i) => xAt(i).toFixed(1) + "," + yAt(Number(p.loss)).toFixed(1)).join(" "));
+    svg.appendChild(poly);
+  }
+  const last = pts[pts.length - 1];
+  const dot = document.createElementNS(NS, "circle");
+  dot.setAttribute("cx", xAt(pts.length - 1).toFixed(1));
+  dot.setAttribute("cy", yAt(Number(last.loss)).toFixed(1));
+  dot.setAttribute("r", "3.5"); dot.setAttribute("fill", "#a5b4fc");
+  svg.appendChild(dot);
+}
+async function loadTrainInfo(keepJob = true) {
+  try {
+    const d = await (await apiFetch("/train/info")).json();
+    if (!d.ok) { showTrMsg(d.error || "读取训练环境失败", "err"); return; }
+    const bRepo = $("trBdgRepo");
+    const repoOk = d.km_repo_ok && d.km_kogine_ok;
+    bRepo.className = "badge " + (repoOk ? "ok" : "warn");
+    bRepo.textContent = repoOk ? "Trainer 就绪" : "Trainer 缺失";
+    const bMod = $("trBdgModel");
+    bMod.className = "badge " + (d.models_ok ? "ok" : "err");
+    bMod.textContent = d.models_ok ? "MOSS 模型就绪" : "模型缺失";
+    const bDisk = $("trBdgDisk");
+    const df = Number(d.disk_free_gb || 0);
+    bDisk.className = "badge " + (df >= 2 ? "ok" : (df >= 0.8 ? "warn" : "err"));
+    bDisk.textContent = "剩余 " + df.toFixed(1) + " GB";
+    const bQkv = $("trBdgQkv");
+    bQkv.className = "badge";
+    bQkv.textContent = d.models_ok ? ("QKV " + (d.detected_fused_qkv ? "fused" : "split")) : "QKV --";
+
+    const sel = $("trJobSel"), prev = keepJob ? state.trJobId : "";
+    sel.innerHTML = "";
+    const opt0 = document.createElement("option"); opt0.value = ""; opt0.textContent = (d.jobs && d.jobs.length) ? "-- 选择数据集 --" : "-- 暂无数据集，请在下方新建 --";
+    sel.appendChild(opt0);
+    (d.jobs || []).forEach(j => {
+      const o = document.createElement("option"); o.value = j.job_id;
+      o.textContent = j.job_id + " (" + j.image_count + "图 · 缓存" + j.cache_mb + "MB)";
+      sel.appendChild(o);
+    });
+    const wanted = prev && (d.jobs || []).some(j => j.job_id === prev) ? prev : ((d.jobs && d.jobs[0]) ? d.jobs[0].job_id : "");
+    if (wanted) {
+      sel.value = wanted;
+      state.trJobId = wanted;
+      await loadTrainJob(wanted);
+    } else {
+      state.trJobId = ""; state.trImages = []; renderTrainImages(); $("trJobInfoTip").classList.remove("show");
+    }
+    if (d.active && d.active.running) startTrainPoll();
+  } catch (e) { showTrMsg("读取环境异常：" + e.message, "err"); }
+}
+async function loadTrainJob(jobId) {
+  if (!jobId) { state.trJobId = ""; state.trImages = []; renderTrainImages(); return; }
+  try {
+    const d = await (await apiFetch("/train/job?job=" + encodeURIComponent(jobId))).json();
+    if (!d.ok) { showTrMsg(d.error || "读取任务失败", "err"); return; }
+    state.trJobId = d.job_id;
+    state.trImages = (d.images || []).map(x => ({ ...x, _t: Date.now() }));
+    const meta = d.meta || {};
+    setTrCaptionMode(meta.caption_mode || "nl");
+    $("trTrigger").value = meta.trigger_word || "";
+    if (!$("trOutName").value.trim()) $("trOutName").value = d.job_id;
+    renderTrainImages();
+    fillRecParams(d.recommended);
+    const tip = $("trJobInfoTip");
+    tip.textContent = "任务 " + d.job_id + " · 缓存 " + d.cache_mb + " MB · 训练产物 " + d.runs_mb + " MB" + (meta.last_exported ? " · 上次导出：" + meta.last_exported : "");
+    tip.classList.add("show");
+  } catch (e) { showTrMsg("读取任务异常：" + e.message, "err"); }
+}
+async function createTrainJob() {
+  const jid = $("trNewJobId").value.trim();
+  if (!jid) { showTrMsg("请输入新建任务名", "err"); return; }
+  showTrMsg("");
+  try {
+    const d = await (await apiFetch("/train/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: jid, mode: state.trCaptionMode }) })).json();
+    if (!d.ok) { showTrMsg(d.error || "创建失败", "err"); return; }
+    $("trNewJobId").value = "";
+    state.trJobId = d.job_id;
+    $("trOutName").value = d.job_id;
+    showTrMsg("已创建数据集：" + d.job_id, "ok");
+    await loadTrainInfo(true);
+  } catch (e) { showTrMsg("创建异常：" + e.message, "err"); }
+}
+function uploadRawWithProgress(url, file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded * 100) / e.total);
+        $("trUpProgBar").style.width = pct + "%";
+        $("trUpProgTxt").textContent = "上传中 " + pct + "% (" + fmtSize(e.loaded) + " / " + fmtSize(e.total) + ")";
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401 && state.authEnabled) { location.replace("/"); reject(new Error("请先登录")); return; }
+      try { resolve({ status: xhr.status, data: JSON.parse(xhr.responseText || "{}") }); }
+      catch (err) { reject(new Error("响应解析失败")); }
+    };
+    xhr.onerror = () => reject(new Error("网络中断"));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.send(file);
+  });
+}
+async function handleTrainZipUpload(file) {
+  if (!state.trJobId) { showTrMsg("请先选择或创建数据集", "err"); return; }
+  showTrMsg(""); $("trUpProgWrap").classList.remove("hidden"); $("trUpProgBar").style.width = "0%"; $("trUpProgTxt").textContent = "准备上传 ZIP...";
+  try {
+    const url = "/train/upload?job=" + encodeURIComponent(state.trJobId) + "&type=zip&filename=" + encodeURIComponent(file.name);
+    const { data: d } = await uploadRawWithProgress(url, file);
+    if (!d.ok) { showTrMsg(d.error || "ZIP 上传失败", "err"); return; }
+    showTrMsg("已导入 " + d.added_count + " 张图片（自动导入标注 " + (d.captioned_count || 0) + " 条" + (d.skipped_count ? "，跳过 " + d.skipped_count + " 项" : "") + "）", "ok");
+    await loadTrainJob(state.trJobId);
+    loadTrainInfo(true);
+  } catch (e) { showTrMsg("ZIP 上传异常：" + e.message, "err"); }
+  finally { setTimeout(() => $("trUpProgWrap").classList.add("hidden"), 900); $("trZipInput").value = ""; }
+}
+async function handleTrainImgsUpload(files) {
+  if (!state.trJobId) { showTrMsg("请先选择或创建数据集", "err"); return; }
+  if (!files || !files.length) return;
+  showTrMsg(""); $("trUpProgWrap").classList.remove("hidden");
+  let okCount = 0;
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const pct = Math.round(((i + 0.2) * 100) / files.length);
+      $("trUpProgBar").style.width = pct + "%";
+      $("trUpProgTxt").textContent = "上传图片 " + (i + 1) + "/" + files.length + "：" + f.name;
+      const url = "/train/upload?job=" + encodeURIComponent(state.trJobId) + "&filename=" + encodeURIComponent(f.name);
+      const { data: d } = await uploadRawWithProgress(url, f);
+      if (!d.ok) { showTrMsg("第 " + (i + 1) + " 张失败：" + (d.error || "上传失败"), "err"); break; }
+      okCount += d.added_count || 1;
+    }
+    if (okCount > 0) showTrMsg("成功上传 " + okCount + " 张图片", "ok");
+    await loadTrainJob(state.trJobId);
+    loadTrainInfo(true);
+  } catch (e) { showTrMsg("图片上传异常：" + e.message, "err"); }
+  finally { setTimeout(() => $("trUpProgWrap").classList.add("hidden"), 900); $("trImgInput").value = ""; }
+}
+async function saveTrainCaptions() {
+  if (!state.trJobId) { showTrMsg("请先选择数据集", "err"); return; }
+  try {
+    const d = await (await apiFetch("/train/captions", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.trJobId, items: collectCaptionsFromDom(), caption_mode: state.trCaptionMode, trigger_word: $("trTrigger").value.trim() })
+    })).json();
+    if (!d.ok) { showTrMsg(d.error || "保存失败", "err"); return; }
+    showTrMsg("已保存 " + (d.saved_count || 0) + " 条标注", "ok");
+  } catch (e) { showTrMsg("保存异常：" + e.message, "err"); }
+}
+async function moveTrainImg(filename, direction) {
+  if (!state.trJobId) return;
+  try {
+    const d = await (await apiFetch("/train/image/move", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.trJobId, file: filename, direction })
+    })).json();
+    if (!d.ok) { showTrMsg(d.error || "排序失败", "err"); return; }
+    state.trImages = (d.images || []).map(x => ({ ...x, _t: Date.now() }));
+    renderTrainImages();
+  } catch (e) { showTrMsg("排序异常：" + e.message, "err"); }
+}
+async function deleteTrainImg(filename) {
+  if (!state.trJobId) return;
+  try {
+    const d = await (await apiFetch("/train/image/delete", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.trJobId, file: filename })
+    })).json();
+    if (!d.ok) { showTrMsg(d.error || "删除失败", "err"); return; }
+    state.trImages = (d.images || []).map(x => ({ ...x, _t: Date.now() }));
+    renderTrainImages();
+    if (d.recommended) fillRecParams(d.recommended);
+  } catch (e) { showTrMsg("删除异常：" + e.message, "err"); }
+}
+async function startTraining() {
+  if (!state.trJobId) { showTrMsg("请先选择数据集", "err"); return; }
+  const outName = $("trOutName").value.trim() || state.trJobId;
+  showTrMsg("");
+  // Save current captions before kicking off training
+  if (state.trImages.length) {
+    try {
+      await apiFetch("/train/captions", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: state.trJobId, items: collectCaptionsFromDom(), caption_mode: state.trCaptionMode, trigger_word: $("trTrigger").value.trim() })
+      });
+    } catch (e) {}
+  }
+  const payload = {
+    job_id: state.trJobId,
+    out_name: outName,
+    overwrite: $("trOverwrite").checked,
+    caption_mode: state.trCaptionMode,
+    param_mode: state.trParamMode,
+  };
+  if (state.trParamMode === "manual") {
+    Object.assign(payload, {
+      steps: Number($("trSteps").value),
+      warmup: Number($("trWarmup").value),
+      dim: Number($("trDim").value),
+      alpha: Number($("trAlpha").value),
+      lr: Number($("trLr").value),
+      resolution: Number($("trRes").value),
+      save_every: Number($("trSaveEvery").value),
+      algo: $("trAlgo").value,
+      fused_qkv: $("trFused").value,
+      caption_variants: Number($("trCapVars").value),
+      flip: $("trFlip").checked,
+    });
+  }
+  try {
+    const d = await (await apiFetch("/train/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })).json();
+    if (!d.ok) { showTrMsg(d.error || "启动失败", "err"); return; }
+    showTrMsg(d.warning ? ("已开始训练（提示：" + d.warning + "）") : "已启动后台训练任务", d.warning ? "warn" : "ok");
+    $("trDoneCard").classList.add("hidden");
+    startTrainPoll();
+    pollTrainStatus();
+  } catch (e) { showTrMsg("启动异常：" + e.message, "err"); }
+}
+async function stopTraining() {
+  try {
+    const d = await (await apiFetch("/train/stop", { method: "POST" })).json();
+    if (!d.ok) { showTrMsg(d.error || "停止失败", "err"); return; }
+    showTrMsg("已发送停止信号", "warn");
+    pollTrainStatus();
+  } catch (e) { showTrMsg("停止异常：" + e.message, "err"); }
+}
+async function pollTrainStatus() {
+  try {
+    const s = await (await apiFetch("/train/status")).json();
+    if (!s.ok) return;
+    const [pTxt, pCls] = PHASE_LABELS[s.phase] || [s.phase || "空闲", ""];
+    const pb = $("trPhaseBdg"); pb.className = "badge " + pCls; pb.textContent = pTxt;
+    $("trStartBtn").disabled = !!s.running;
+    $("trStopBtn").disabled = !s.running;
+    $("trProgBar").style.width = Math.max(0, Math.min(100, Number(s.pct || 0))) + "%";
+    $("trStStep").textContent = (s.step || 0) + " / " + (s.total_steps || 0);
+    $("trStLoss").textContent = s.loss != null ? Number(s.loss).toFixed(4) : "--";
+    $("trStSpeed").textContent = s.speed || "--";
+    $("trStEta").textContent = s.eta || "--";
+    renderLossSvg(s.loss_history || []);
+    $("trLogBox").textContent = (s.log_tail && s.log_tail.length) ? s.log_tail.join("\n") : "暂无日志";
+    const doneCard = $("trDoneCard");
+    if (s.phase === "done" && s.exported_file) {
+      state.trLastExported = s.exported_file;
+      $("trDoneInfo").textContent = "models/loras/" + s.exported_file + " (" + fmtSize(s.exported_size || 0) + ")";
+      doneCard.classList.remove("hidden");
+    } else {
+      doneCard.classList.add("hidden");
+    }
+    if (s.phase === "error" && s.error) showTrMsg("训练出错：" + s.error, "err");
+    if (s.running && !$("viewTrain").classList.contains("hidden")) startTrainPoll();
+    else stopTrainPoll();
+  } catch (e) {}
+}
+
 // --- Event bindings ---
 $("vbtnGen").onclick = () => switchView("gen");
 $("vbtnLora").onclick = () => switchView("lora");
+$("vbtnTrain").onclick = () => switchView("train");
+$("mossCustomLoraStr").oninput = e => $("mossCustomLoraStrVal").textContent = fmt(e.target.value);
+$("trRefreshBtn").onclick = () => loadTrainInfo(true);
+$("trJobSel").onchange = e => loadTrainJob(e.target.value);
+$("trCreateJobBtn").onclick = createTrainJob;
+$("trNewJobId").onkeydown = e => { if (e.key === "Enter") createTrainJob(); };
+$("trModeNl").onclick = () => setTrCaptionMode("nl");
+$("trModeTags").onclick = () => setTrCaptionMode("tags");
+$("trParamAuto").onclick = () => setTrParamMode("auto");
+$("trParamManual").onclick = () => setTrParamMode("manual");
+$("trZipInput").onchange = e => { const f = e.target.files && e.target.files[0]; if (f) handleTrainZipUpload(f); };
+$("trImgInput").onchange = e => { const fs = e.target.files; if (fs && fs.length) handleTrainImgsUpload(Array.from(fs)); };
+$("trSaveCapBtn").onclick = saveTrainCaptions;
+$("trPrependBtn").onclick = () => {
+  const tw = $("trTrigger").value.trim(); if (!tw) { showTrMsg("请先填写触发词", "warn"); return; }
+  const sep = state.trCaptionMode === "tags" ? ", " : " ";
+  state.trImages.forEach(it => {
+    const cur = (it.caption || "").trim();
+    if (!cur) it.caption = tw;
+    else if (!cur.startsWith(tw)) it.caption = tw + sep + cur;
+  });
+  renderTrainImages();
+};
+$("trFillEmptyBtn").onclick = () => {
+  const tw = $("trTrigger").value.trim(); if (!tw) { showTrMsg("请先填写触发词", "warn"); return; }
+  state.trImages.forEach(it => { if (!(it.caption || "").trim()) it.caption = tw; });
+  renderTrainImages();
+};
+$("trCleanBtn").onclick = async () => {
+  if (!state.trJobId) return;
+  try {
+    const d = await (await apiFetch("/train/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: state.trJobId }) })).json();
+    if (!d.ok) { showTrMsg(d.error || "清理失败", "err"); return; }
+    showTrMsg("已清理缓存与产物，释放 " + d.freed_mb + " MB（剩余 " + d.disk_free_gb + " GB）", "ok");
+    loadTrainInfo(true);
+  } catch (e) { showTrMsg("清理异常：" + e.message, "err"); }
+};
+$("trDelJobBtn").onclick = async () => {
+  if (!state.trJobId) return;
+  if (!state.trDelJobConfirm) {
+    state.trDelJobConfirm = true;
+    $("trDelJobBtn").textContent = "确认删除"; $("trDelJobBtn").classList.add("danger");
+    if (state.trDelJobTimer) clearTimeout(state.trDelJobTimer);
+    state.trDelJobTimer = setTimeout(() => { state.trDelJobConfirm = false; $("trDelJobBtn").textContent = "删除任务"; $("trDelJobBtn").classList.remove("danger"); }, 4000);
+    return;
+  }
+  state.trDelJobConfirm = false;
+  if (state.trDelJobTimer) clearTimeout(state.trDelJobTimer);
+  $("trDelJobBtn").textContent = "删除任务"; $("trDelJobBtn").classList.remove("danger");
+  try {
+    const d = await (await apiFetch("/train/job?job=" + encodeURIComponent(state.trJobId), { method: "DELETE" })).json();
+    if (!d.ok) { showTrMsg(d.error || "删除失败", "err"); return; }
+    showTrMsg("已删除任务：" + state.trJobId, "ok");
+    state.trJobId = ""; $("trOutName").value = "";
+    loadTrainInfo(false);
+  } catch (e) { showTrMsg("删除异常：" + e.message, "err"); }
+};
+$("trStartBtn").onclick = startTraining;
+$("trStopBtn").onclick = stopTraining;
+$("trTryMossBtn").onclick = async () => {
+  const f = state.trLastExported;
+  await loadModels();
+  switchView("gen");
+  switchModel("moss");
+  if (f) {
+    const sel = $("mossCustomLora");
+    if (!Array.from(sel.options).some(o => o.value === f)) {
+      const o = document.createElement("option"); o.value = f; o.textContent = f; sel.appendChild(o);
+    }
+    sel.value = f;
+    showMsg("已切换至 MOSS 并挂载自训 LoRA：" + f + "（若提示未识别，重启 ComfyUI 后重试）", "ok");
+    $("mossLoraCard").scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+};
 $("logoutBtn").onclick = async () => { try { await fetch("/logout", { method: "POST" }); } finally { location.replace("/"); } };
 $("tabAnima").onclick = () => switchModel("anima");
 $("tabMoss").onclick = () => switchModel("moss");
@@ -1818,7 +3653,9 @@ $("genBtn").onclick = async () => {
       sampler: $("sampler").value, scheduler: $("scheduler").value, clip_type: $("clipType").value,
       denoise: Number($("denoise").value), accel_enabled: isAccelOn(), accel_mode: state.accelMode,
       accel_strength: accelStrengthVal, extra_lora: $("extraLora").value || null,
-      extra_lora_strength: Number($("extraLoraStr").value)
+      extra_lora_strength: Number($("extraLoraStr").value),
+      custom_lora: state.model === "moss" ? ($("mossCustomLora").value || null) : null,
+      custom_lora_strength: Number($("mossCustomLoraStr").value)
     };
     if (state.refB64) payload.ref_image_b64 = state.refB64;
     else if (state.refOutput) payload.ref_output_file = state.refOutput;
@@ -1887,6 +3724,29 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请求体为空或超过限制")
         return self.rfile.read(length)
 
+    def _read_body_to_file(self, dest_path: str, max_bytes: int) -> int:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("无效的 Content-Length") from exc
+        if length <= 0:
+            raise ValueError("上传内容为空")
+        if length > max_bytes:
+            raise ValueError(f"上传文件超过 {max_bytes // (1024 * 1024)} MB 限制")
+        remaining = length
+        written = 0
+        with open(dest_path, "wb") as f:
+            while remaining > 0:
+                chunk = self.rfile.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                f.write(chunk)
+                written += len(chunk)
+                remaining -= len(chunk)
+        if written <= 0:
+            raise ValueError("上传内容为空")
+        return written
+
     def _require_auth(self) -> bool:
         if _verify_session(self.headers.get("Cookie")):
             return True
@@ -1927,9 +3787,9 @@ class Handler(BaseHTTPRequestHandler):
         cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         self._send_json(200, {"ok": True}, {"Set-Cookie": cookie})
 
-    def _read_json_obj(self) -> dict[str, Any] | None:
+    def _read_json_obj(self, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any] | None:
         try:
-            raw = self._read_body()
+            raw = self._read_body(max_bytes)
             obj = json.loads(raw.decode("utf-8"))
             if not isinstance(obj, dict):
                 raise ValueError("JSON 必须为对象")
@@ -1967,6 +3827,35 @@ class Handler(BaseHTTPRequestHandler):
             q = qs.get("q", [""])[0]
             token = qs.get("token", [""])[0].strip() or None
             self._send_json(200, _search_loras(source, q, token))
+        elif path == "/train/info":
+            self._send_json(200, _train_info_payload())
+        elif path == "/train/job":
+            qs = urllib.parse.parse_qs(parsed.query)
+            job_id = qs.get("job", [""])[0]
+            try:
+                self._send_json(200, _train_job_payload(job_id))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+        elif path == "/train/thumb":
+            qs = urllib.parse.parse_qs(parsed.query)
+            job_id = qs.get("job", [""])[0]
+            fname = qs.get("file", [""])[0]
+            try:
+                jdir = _train_job_dir(job_id, must_exist=True)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            target = _resolve_safe_file(_job_paths(jdir)["images"], fname, IMAGE_EXTS)
+            if not target:
+                self._send_json(404, {"ok": False, "error": "图片不存在或路径非法"})
+                return
+            with open(target, "rb") as f:
+                data = f.read()
+            self._send_bytes(200, data, mimetypes.guess_type(target)[0] or "application/octet-stream", "private, max-age=60")
+        elif path == "/train/status":
+            snap = _train_snapshot()
+            snap.pop("stop_requested", None)
+            self._send_json(200, {"ok": True, **snap})
         elif path.startswith("/output/"):
             target = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), path[len("/output/"):], IMAGE_EXTS)
             if not target:
@@ -1989,8 +3878,254 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"ok": False, "error": "Not found"})
 
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._require_auth():
+            return
+        if parsed.path == "/train/job":
+            qs = urllib.parse.parse_qs(parsed.query)
+            job_id = qs.get("job", [""])[0]
+            try:
+                jid = sanitize_job_id(job_id)
+                if _train_is_job_active(jid):
+                    self._send_json(409, {"ok": False, "error": "该任务正在训练中，请先停止训练"})
+                    return
+                jdir = _train_job_dir(jid, must_exist=True)
+                shutil.rmtree(jdir)
+                self._send_json(200, {"ok": True, "deleted": jid})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"删除失败：{exc}"})
+            return
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+    def _handle_train_upload(self, query: str) -> None:
+        qs = urllib.parse.parse_qs(query)
+        ctype = (self.headers.get("Content-Type") or "").lower()
+
+        if "application/json" in ctype:
+            req = self._read_json_obj(MAX_UPLOAD_JSON_BYTES)
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or qs.get("job", [""])[0]))
+                jdir = _train_job_dir(jid, must_exist=True)
+                ds_dir = _job_paths(jdir)["images"]
+                os.makedirs(ds_dir, exist_ok=True)
+                raw_items = req.get("images")
+                if not isinstance(raw_items, list):
+                    if req.get("data"):
+                        raw_items = [{"name": req.get("filename") or "image.png", "data": req.get("data"), "caption": req.get("caption", "")}]
+                    else:
+                        raise ValueError("缺少 images 数组")
+                cur_count = len(_list_job_images(ds_dir))
+                if cur_count + len(raw_items) > MAX_DATASET_IMAGES:
+                    raise ValueError(f"图片总数将超过上限 {MAX_DATASET_IMAGES} 张")
+                next_idx = _next_image_index(ds_dir)
+                added: list[dict[str, Any]] = []
+                captioned = 0
+                for item in raw_items:
+                    if not isinstance(item, dict) or not item.get("data"):
+                        continue
+                    data_str = str(item["data"]).strip()
+                    raw_b64 = data_str.partition(",")[2] if (data_str.startswith("data:") and "," in data_str) else data_str
+                    try:
+                        raw = base64.b64decode("".join(raw_b64.split()), validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise ValueError("图片 Base64 解码失败") from exc
+                    if not raw or len(raw) > MAX_SINGLE_IMG_BYTES:
+                        raise ValueError("单张图片为空或超过 50 MB 限制")
+                    ext = _detect_image_ext(raw)
+                    if not ext:
+                        raise ValueError("仅支持真实 PNG / JPG / WEBP 图片格式")
+                    out_name = f"{next_idx:03d}{ext}"
+                    out_path = os.path.join(ds_dir, out_name)
+                    while os.path.exists(out_path):
+                        next_idx += 1
+                        out_name = f"{next_idx:03d}{ext}"
+                        out_path = os.path.join(ds_dir, out_name)
+                    next_idx += 1
+                    with open(out_path, "wb") as f:
+                        f.write(raw)
+                    cap = str(item.get("caption") or "").replace("\x00", "").strip()
+                    if cap:
+                        _write_caption_text(out_path, cap)
+                        captioned += 1
+                    added.append({"filename": out_name, "size_bytes": len(raw), "has_caption": bool(cap)})
+                self._send_json(200, {"ok": True, "added_count": len(added), "captioned_count": captioned, "added": added})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"上传失败：{exc}"})
+            return
+
+        # Raw binary upload (.zip or single image)
+        job_id = qs.get("job", [""])[0]
+        up_type = qs.get("type", [""])[0].strip().lower()
+        orig_name = urllib.parse.unquote(qs.get("filename", [""])[0]).strip()
+        is_zip = up_type == "zip" or orig_name.lower().endswith(".zip") or ("zip" in ctype)
+        tmp_path: str | None = None
+        try:
+            jid = sanitize_job_id(job_id)
+            jdir = _train_job_dir(jid, must_exist=True)
+            ds_dir = _job_paths(jdir)["images"]
+            os.makedirs(ds_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".up_", dir=jdir)
+            os.close(fd)
+            cap = MAX_ZIP_BYTES if is_zip else MAX_SINGLE_IMG_BYTES
+            self._read_body_to_file(tmp_path, cap)
+            if is_zip:
+                res = extract_zip_safely(tmp_path, ds_dir)
+                self._send_json(200, {"ok": True, **res})
+            else:
+                cur_count = len(_list_job_images(ds_dir))
+                if cur_count + 1 > MAX_DATASET_IMAGES:
+                    raise ValueError(f"图片总数已达上限 {MAX_DATASET_IMAGES} 张")
+                with open(tmp_path, "rb") as f:
+                    raw = f.read(MAX_SINGLE_IMG_BYTES + 1)
+                if not raw or len(raw) > MAX_SINGLE_IMG_BYTES:
+                    raise ValueError("单张图片为空或超过 50 MB 限制")
+                ext = _detect_image_ext(raw)
+                if not ext:
+                    raise ValueError("仅支持真实 PNG / JPG / WEBP 图片格式")
+                next_idx = _next_image_index(ds_dir)
+                out_name = f"{next_idx:03d}{ext}"
+                out_path = os.path.join(ds_dir, out_name)
+                while os.path.exists(out_path):
+                    next_idx += 1
+                    out_name = f"{next_idx:03d}{ext}"
+                    out_path = os.path.join(ds_dir, out_name)
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+                self._send_json(200, {"ok": True, "added_count": 1, "captioned_count": 0, "added": [{"filename": out_name, "size_bytes": len(raw)}]})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": f"上传失败：{exc}"})
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _handle_train_start(self) -> None:
+        req = self._read_json_obj()
+        if req is None:
+            return
+        try:
+            jid = sanitize_job_id(str(req.get("job_id") or ""))
+            jdir = _train_job_dir(jid, must_exist=True)
+            paths = _job_paths(jdir)
+            images = _list_job_images(paths["images"])
+            if not images:
+                raise ValueError("数据集为空，请先上传至少 1 张图片")
+
+            out_raw = str(req.get("out_name") or jid).strip()
+            out_filename = _sanitize_lora_name(out_raw)
+            overwrite = bool(req.get("overwrite", False))
+            target_lora = os.path.join(COMFY_DIR, "models", "loras", out_filename)
+            if os.path.exists(target_lora) and not overwrite:
+                raise ValueError(f"同名 LoRA 已存在：{out_filename}（请更换名称或勾选「允许覆盖同名」）")
+
+            if not os.path.isdir(KM_REPO):
+                raise ValueError(f"未找到 KohakuMossTrainer 目录：{KM_REPO}")
+            if not ((os.path.isfile(KM_KOGINE) and os.access(KM_KOGINE, os.X_OK)) or shutil.which(KM_KOGINE)):
+                raise ValueError(f"未找到可执行 kogine：{KM_KOGINE}")
+
+            models = discover_train_models()
+            if not models["ready"]:
+                raise ValueError("缺少训练模型文件：" + ", ".join(models["missing"]))
+
+            disk_free = _disk_free_gb(jdir)
+            if disk_free < MIN_TRAIN_DISK_GB:
+                raise ValueError(f"磁盘剩余空间不足（{disk_free:.2f} GB < {MIN_TRAIN_DISK_GB} GB），请先清理缓存")
+            warning = f"磁盘剩余空间偏低（{disk_free:.2f} GB），建议训练后及时清理缓存" if disk_free < WARN_TRAIN_DISK_GB else None
+
+            params = normalize_train_params(req, len(images))
+            run_name = _sanitize_run_slug(out_filename)
+            data_py_txt, train_py_txt = generate_km_configs(
+                ds_dir=paths["images"],
+                cache_dir=paths["cache"],
+                runs_dir=paths["runs"],
+                run_name=run_name,
+                weights_dir=models["weights_dir"],
+                transformer=models["transformer"],
+                text_encoder=models["text_encoder"],
+                vae=models["vae"],
+                params=params,
+                detected_fused_qkv=models["detected_fused_qkv"],
+            )
+
+            with TRAIN_LOCK:
+                if TRAIN_STATE.get("running"):
+                    self._send_json(409, {"ok": False, "error": "已有训练任务正在运行中，请先等待完成或停止"})
+                    return
+                os.makedirs(paths["configs"], exist_ok=True)
+                os.makedirs(paths["cache"], exist_ok=True)
+                os.makedirs(paths["runs"], exist_ok=True)
+                data_py_path = os.path.join(paths["configs"], "data.py")
+                train_py_path = os.path.join(paths["configs"], "train.py")
+                with open(data_py_path, "w", encoding="utf-8") as f:
+                    f.write(data_py_txt)
+                with open(train_py_path, "w", encoding="utf-8") as f:
+                    f.write(train_py_txt)
+
+                TRAIN_STATE.update({
+                    "running": True,
+                    "phase": "starting",
+                    "job_id": jid,
+                    "out_name": out_filename,
+                    "step": 0,
+                    "total_steps": params["steps"],
+                    "pct": 0,
+                    "loss": None,
+                    "lr": params["lr"],
+                    "grad_norm": None,
+                    "speed": "",
+                    "eta": "",
+                    "elapsed": "",
+                    "loss_history": [],
+                    "log_tail": [],
+                    "exported_file": None,
+                    "exported_size": 0,
+                    "exported_path": None,
+                    "error": None,
+                    "warning": warning,
+                    "stop_requested": False,
+                    "started_at": time.time(),
+                    "finished_at": None,
+                })
+
+            t = threading.Thread(
+                target=_train_worker,
+                args=(
+                    jid, jdir, out_filename, overwrite, run_name,
+                    data_py_path, train_py_path, models["text_encoder_path"], models["vae_path"],
+                    params["steps"], params,
+                ),
+                daemon=True,
+            )
+            t.start()
+            self._send_json(202, {
+                "ok": True,
+                "job_id": jid,
+                "out_name": out_filename,
+                "params": params,
+                "recommended": compute_recommended_params(len(images)),
+                "config_data": data_py_path,
+                "config_train": train_py_path,
+                "warning": warning,
+            })
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": f"启动失败：{exc}"})
+
     def do_POST(self) -> None:
-        path = urllib.parse.urlsplit(self.path).path
+        parsed_req = urllib.parse.urlsplit(self.path)
+        path = parsed_req.path
         if path == "/login":
             self._handle_login()
             return
@@ -2057,6 +4192,143 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"删除失败：{exc}"})
             return
 
+        if path == "/train/jobs":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or ""))
+                mode = str(req.get("mode") or "nl").strip().lower()
+                if mode not in ("nl", "tags"):
+                    mode = "nl"
+                jdir = _train_job_dir(jid, must_exist=False)
+                if os.path.exists(jdir):
+                    raise ValueError(f"任务已存在：{jid}")
+                paths = _job_paths(jdir)
+                os.makedirs(paths["images"], exist_ok=True)
+                _write_job_meta(jdir, {"caption_mode": mode, "trigger_word": "", "created_at": int(time.time())})
+                self._send_json(201, {"ok": True, "job_id": jid, "caption_mode": mode})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"创建失败：{exc}"})
+            return
+
+        if path == "/train/upload":
+            self._handle_train_upload(parsed_req.query)
+            return
+
+        if path == "/train/captions":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or ""))
+                jdir = _train_job_dir(jid, must_exist=True)
+                ds_dir = _job_paths(jdir)["images"]
+                items = req.get("items") or []
+                if not isinstance(items, list):
+                    raise ValueError("items 须为数组")
+                saved = 0
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    fname = str(it.get("file") or "")
+                    target = _resolve_safe_file(ds_dir, fname, IMAGE_EXTS)
+                    if not target:
+                        continue
+                    _write_caption_text(target, str(it.get("caption") or ""))
+                    saved += 1
+                meta = _read_job_meta(jdir)
+                cm = str(req.get("caption_mode") or meta.get("caption_mode") or "nl").strip().lower()
+                if cm in ("nl", "tags"):
+                    meta["caption_mode"] = cm
+                if "trigger_word" in req:
+                    meta["trigger_word"] = str(req.get("trigger_word") or "").replace("\x00", "").strip()[:120]
+                meta["updated_at"] = int(time.time())
+                _write_job_meta(jdir, meta)
+                self._send_json(200, {"ok": True, "saved_count": saved})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"保存失败：{exc}"})
+            return
+
+        if path == "/train/image/delete":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or ""))
+                if _train_is_job_active(jid):
+                    self._send_json(409, {"ok": False, "error": "该任务正在训练中，无法删除图片"})
+                    return
+                jdir = _train_job_dir(jid, must_exist=True)
+                ds_dir = _job_paths(jdir)["images"]
+                target = _resolve_safe_file(ds_dir, str(req.get("file") or ""), IMAGE_EXTS)
+                if not target:
+                    raise ValueError("图片不存在或路径非法")
+                os.remove(target)
+                txt_path = os.path.splitext(target)[0] + ".txt"
+                if os.path.isfile(txt_path):
+                    os.remove(txt_path)
+                imgs = _list_job_images(ds_dir)
+                self._send_json(200, {"ok": True, "images": imgs, "recommended": compute_recommended_params(len(imgs))})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"删除失败：{exc}"})
+            return
+
+        if path == "/train/image/move":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or ""))
+                if _train_is_job_active(jid):
+                    self._send_json(409, {"ok": False, "error": "该任务正在训练中，无法调整顺序"})
+                    return
+                jdir = _train_job_dir(jid, must_exist=True)
+                imgs = _move_dataset_image(_job_paths(jdir)["images"], str(req.get("file") or ""), str(req.get("direction") or ""))
+                self._send_json(200, {"ok": True, "images": imgs})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"排序失败：{exc}"})
+            return
+
+        if path == "/train/cleanup":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            try:
+                jid = sanitize_job_id(str(req.get("job_id") or ""))
+                if _train_is_job_active(jid):
+                    self._send_json(409, {"ok": False, "error": "该任务正在训练中，无法清理缓存"})
+                    return
+                jdir = _train_job_dir(jid, must_exist=True)
+                paths = _job_paths(jdir)
+                freed = 0
+                for d in (paths["cache"], paths["runs"]):
+                    if os.path.isdir(d):
+                        freed += _dir_size_bytes(d)
+                        shutil.rmtree(d, ignore_errors=True)
+                self._send_json(200, {"ok": True, "freed_mb": round(freed / (1024 * 1024), 2), "disk_free_gb": _disk_free_gb(jdir)})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"清理失败：{exc}"})
+            return
+
+        if path == "/train/start":
+            self._handle_train_start()
+            return
+
+        if path == "/train/stop":
+            self._send_json(200, _stop_active_train())
+            return
+
         if path != "/generate":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
@@ -2092,6 +4364,8 @@ class Handler(BaseHTTPRequestHandler):
                 accel_strength=_clamp_float(req.get("accel_strength"), 0.0, 1.5, 1.0),
                 extra_lora=req.get("extra_lora"),
                 extra_lora_strength=_clamp_float(req.get("extra_lora_strength"), 0.0, 2.0, 0.8),
+                custom_lora=req.get("custom_lora"),
+                custom_lora_strength=_clamp_float(req.get("custom_lora_strength"), 0.0, 1.5, 0.8),
                 models_info=discover_models(check_remote=False),
             )
             img = _submit_and_wait(wf)
@@ -2132,7 +4406,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v4 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 

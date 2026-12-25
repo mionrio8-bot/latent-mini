@@ -29,3 +29,8 @@ MINI_PASS="你的密码" nohup python3 /workspace/app.py > /workspace/app.log 2>
 ```
 
 *(注：`app.py` 仅包含纯界面与代理代码，不包含任何密钥、密码或个人图片。)*
+
+## v5 新增：🧪 训 LoRA 专区（MOSS-Image-SFT）
+
+- 新增顶栏 `🧪 训 LoRA` 标签（同样受 `MINI_PASS` 保护，零额外端口）：有序批量传图 / `.zip` 压缩包（含同名 `.txt`）、触发词批量标注、按图数自动填参（含手动微调）、一键释放显存并调用 `KohakuMossTrainer`（W7900D ROCm 验证参数 + 自动检测 fused `qkv`）、实时进度与 SVG Loss 曲线、自动导出至 `ComfyUI/models/loras/` 与一键清理缓存。
+- MOSS 生图页新增默认关闭的 `额外 / 自训 LoRA` 挂载选项。
