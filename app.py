@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v5.1 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -102,6 +102,7 @@ MODEL_DEFAULTS: dict[str, dict[str, Any]] = {
     "anima": {"steps": 10, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "clip_type": "stable_diffusion"},
     "moss": {"steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "clip_type": "moss_image"},
     "qwen21": {"steps": 25, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "clip_type": "qwen_image"},
+    "sdxl": {"steps": 28, "cfg": 5.5, "sampler": "euler_ancestral", "scheduler": "karras", "clip_type": "sdxl"},
 }
 ACCEL_PRESETS: dict[str, dict[str, Any]] = {
     "8step": {"label": "8步 DMD (稳)", "steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple"},
@@ -284,6 +285,7 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
     clips = _scan_safetensors("text_encoders", comfy_dir)
     vaes = _scan_safetensors("vae", comfy_dir)
     loras = _scan_safetensors("loras", comfy_dir)
+    ckpts = _scan_safetensors("checkpoints", comfy_dir)
 
     a_unet = _pick_first(unets, ["anima"])
     a_clip = _pick_first(clips, ["qwen_3_06b", "06b", "0.6b", "anima"]) or _pick_first(clips, ["qwen"], ("moss", "3_5", "3.5", "9b", "vl", "8b"))
@@ -308,6 +310,14 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
         "anima": {"ready": bool(a_unet and a_clip and a_vae), "unet": a_unet, "clip": a_clip, "vae": a_vae, "defaults": dict(MODEL_DEFAULTS["anima"])},
         "moss": {"ready": bool(m_unet and m_clip and m_vae), "unet": m_unet, "clip": m_clip, "vae": m_vae, "defaults": dict(MODEL_DEFAULTS["moss"])},
         "qwen21": {"ready": bool(q_unet and q_clip and q_vae), "unet": q_unet, "clip": q_clip, "vae": q_vae, "defaults": dict(MODEL_DEFAULTS["qwen21"])},
+        "sdxl": {
+            "ready": bool(ckpts),
+            "checkpoint": _pick_first(ckpts, ["zuki", "illustrious", "ill", "wai"]) or (ckpts[0] if ckpts else None),
+            "checkpoints": ckpts,
+            "loras": loras,
+            "accel": {},
+            "defaults": dict(MODEL_DEFAULTS["sdxl"]),
+        },
         "moss_accel": _match_accel(loras),
         "qwen_accel": _match_qwen_accel(loras),
         "loras": loras,
@@ -902,6 +912,7 @@ def build_workflow(
     extra_lora_strength: float = 0.8,
     custom_lora: str | None = None,
     custom_lora_strength: float = 0.8,
+    checkpoint: str | None = None,
     models_info: dict[str, Any] | None = None,
     has_slg: bool | None = None,
     has_qwen_edit: bool | None = None,
@@ -911,7 +922,27 @@ def build_workflow(
         raise ValueError(f"不支持的模型: {model}")
     info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
     m_info = info[model]
-    if not m_info.get("ready"):
+    ckpt_name: str | None = None
+    if model == "sdxl":
+        ckpts = [str(c).replace("\\", "/") for c in (m_info.get("checkpoints") or [])]
+        req_ckpt = (checkpoint or "").strip() if checkpoint is not None else ""
+        if req_ckpt:
+            norm_ckpt = req_ckpt.replace("\\", "/")
+            if (
+                "\x00" in req_ckpt
+                or ".." in norm_ckpt.split("/")
+                or norm_ckpt.startswith("/")
+                or os.path.isabs(req_ckpt)
+                or norm_ckpt not in ckpts
+            ):
+                raise ValueError(f"无效或未找到的 SDXL/ILL 底模: {req_ckpt}")
+            ckpt_name = norm_ckpt
+        else:
+            cand = str(m_info.get("checkpoint") or (ckpts[0] if ckpts else "")).strip().replace("\\", "/")
+            if not cand or cand not in ckpts:
+                raise ValueError("未找到 SDXL/ILL 底模，请放到 ComfyUI/models/checkpoints/")
+            ckpt_name = cand
+    elif not m_info.get("ready"):
         missing = [k for k in ("unet", "clip", "vae") if not m_info.get(k)]
         raise ValueError(f"{model} 模型文件缺失: {', '.join(missing)}")
 
@@ -950,101 +981,171 @@ def build_workflow(
         wf[nid] = {"class_type": class_type, "inputs": inputs}
         return nid
 
-    model_id = add("UNETLoader", {"unet_name": m_info["unet"], "weight_dtype": "default"})
-    clip_id = add("CLIPLoader", {"clip_name": m_info["clip"], "type": eff_clip_type})
-    vae_id = add("VAELoader", {"vae_name": m_info["vae"]})
+    if model == "sdxl":
+        ckpt_id = add("CheckpointLoaderSimple", {"ckpt_name": ckpt_name})
+        model_ref: list[Any] = [ckpt_id, 0]
+        clip_ref: list[Any] = [ckpt_id, 1]
+        vae_ref: list[Any] = [ckpt_id, 2]
 
-    use_accel = False
-    if model == "moss" and accel_enabled:
-        mode = accel_mode if accel_mode in ACCEL_PRESETS else "8step"
-        entry = info.get("moss_accel", {}).get(mode, {})
-        if entry.get("ready") and entry.get("file"):
-            use_accel, accel_file, accel_used = True, entry["file"], mode
-            model_id = add(
-                "LoraLoaderModelOnly",
-                {"model": [model_id, 0], "lora_name": accel_file, "strength_model": _clamp_float(accel_strength, 0.0, 1.5, 1.0)},
-            )
-            eff_cfg, eff_sampler, eff_scheduler = 1.0, "euler", "simple"
-            if steps in (None, "", 0, "0") or eff_steps > 12:
-                eff_steps = 4 if mode == "4step" else 8
-        else:
-            warnings.append(f"未找到 MOSS {ACCEL_PRESETS[mode]['label']} LoRA，已回退为标准模式。")
-    elif model == "qwen21" and accel_enabled:
-        entry = info.get("qwen_accel", {}).get("8step", {})
-        if entry.get("ready") and entry.get("file"):
-            use_accel, accel_file, accel_used = True, entry["file"], "8step"
-            model_id = add(
-                "LoraLoaderModelOnly",
-                {"model": [model_id, 0], "lora_name": accel_file, "strength_model": _clamp_float(accel_strength, 0.0, 1.5, 1.0)},
-            )
-            eff_cfg, eff_sampler, eff_scheduler = 1.0, "euler", "simple"
-            if steps in (None, "", 0, "0") or eff_steps > 12:
-                eff_steps = 8
-        else:
-            warnings.append("未找到 Qwen 8步 Turbo LoRA，已回退为标准模式。")
-
-    known_loras = set(info.get("loras", []))
-    applied_extra: str | None = None
-    req_extra = (extra_lora or "").strip()
-    if req_extra and req_extra != accel_file:
-        if req_extra in known_loras:
-            applied_extra = req_extra
-            model_id = add(
-                "LoraLoaderModelOnly",
-                {"model": [model_id, 0], "lora_name": req_extra, "strength_model": _clamp_float(extra_lora_strength, 0.0, 2.0, 0.8)},
-            )
-        else:
-            warnings.append(f"未找到叠加 LoRA：{req_extra}，已跳过加载。")
-
-    req_custom = (custom_lora or "").strip()
-    if req_custom and req_custom != accel_file and req_custom != applied_extra:
-        if req_custom in known_loras:
-            model_id = add(
-                "LoraLoaderModelOnly",
-                {"model": [model_id, 0], "lora_name": req_custom, "strength_model": _clamp_float(custom_lora_strength, 0.0, 1.5, 0.8)},
-            )
-        else:
-            warnings.append(f"未找到自训/额外 LoRA：{req_custom}，已跳过加载。")
-
-    if model == "moss" and not use_accel:
-        if check_slg_available() if has_slg is None else bool(has_slg):
-            model_id = add(
-                "SkipLayerGuidanceDiTSimple",
-                {"model": [model_id, 0], "double_layers": "", "single_layers": "22", "scale": 3.0, "start_percent": 0.01, "end_percent": 0.15, "rescaling_scale": 0.0},
-            )
-
-    if model == "qwen21":
-        qwen_edit = check_qwen_edit_available() if has_qwen_edit is None else bool(has_qwen_edit)
-        if qwen_edit:
-            resolution = (max(w, h) // 32) * 32
-            if ref_image_name:
-                load_id = add("LoadImage", {"image": ref_image_name})
-                te_id = add(
-                    "TextEncodeQwenImage21",
+        known_loras = set(info.get("loras", []))
+        applied_extra: str | None = None
+        req_extra = (extra_lora or "").strip()
+        if req_extra:
+            if req_extra in known_loras:
+                applied_extra = req_extra
+                l_str = _clamp_float(extra_lora_strength, 0.0, 2.0, 0.8)
+                lora_id = add(
+                    "LoraLoader",
                     {
-                        "clip": [clip_id, 0],
-                        "prompt": prompt,
-                        "negative_prompt": negative_prompt,
-                        "vae": [vae_id, 0],
-                        "resolution": resolution,
-                        "image_1": [load_id, 0],
+                        "model": model_ref,
+                        "clip": clip_ref,
+                        "lora_name": req_extra,
+                        "strength_model": l_str,
+                        "strength_clip": l_str,
                     },
                 )
-                pos_ref, neg_ref, latent_ref = [te_id, 0], [te_id, 1], [te_id, 2]
-                eff_denoise = 1.0
+                model_ref = [lora_id, 0]
+                clip_ref = [lora_id, 1]
             else:
-                te_id = add(
-                    "TextEncodeQwenImage21",
+                warnings.append(f"未找到叠加 LoRA：{req_extra}，已跳过加载。")
+
+        req_custom = (custom_lora or "").strip()
+        if req_custom and req_custom != applied_extra:
+            if req_custom in known_loras:
+                c_str = _clamp_float(custom_lora_strength, 0.0, 2.0, 0.8)
+                lora_id = add(
+                    "LoraLoader",
                     {
-                        "clip": [clip_id, 0],
-                        "prompt": prompt,
-                        "negative_prompt": negative_prompt,
-                        "vae": [vae_id, 0],
-                        "resolution": resolution,
+                        "model": model_ref,
+                        "clip": clip_ref,
+                        "lora_name": req_custom,
+                        "strength_model": c_str,
+                        "strength_clip": c_str,
                     },
                 )
-                latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
-                pos_ref, neg_ref, latent_ref = [te_id, 0], [te_id, 1], [latent_id, 0]
+                model_ref = [lora_id, 0]
+                clip_ref = [lora_id, 1]
+            else:
+                warnings.append(f"未找到自训/额外 LoRA：{req_custom}，已跳过加载。")
+
+        clip_skip_id = add("CLIPSetLastLayer", {"clip": clip_ref, "stop_at_clip_layer": -2})
+        clip_ref = [clip_skip_id, 0]
+
+        pos_id = add("CLIPTextEncode", {"text": prompt, "clip": clip_ref})
+        neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": clip_ref})
+        if ref_image_name:
+            load_id = add("LoadImage", {"image": ref_image_name})
+            scale_id = add("ImageScale", {"image": [load_id, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"})
+            latent_id = add("VAEEncode", {"pixels": [scale_id, 0], "vae": vae_ref})
+        else:
+            latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
+        pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
+    else:
+        model_id = add("UNETLoader", {"unet_name": m_info["unet"], "weight_dtype": "default"})
+        clip_id = add("CLIPLoader", {"clip_name": m_info["clip"], "type": eff_clip_type})
+        vae_id = add("VAELoader", {"vae_name": m_info["vae"]})
+
+        use_accel = False
+        if model == "moss" and accel_enabled:
+            mode = accel_mode if accel_mode in ACCEL_PRESETS else "8step"
+            entry = info.get("moss_accel", {}).get(mode, {})
+            if entry.get("ready") and entry.get("file"):
+                use_accel, accel_file, accel_used = True, entry["file"], mode
+                model_id = add(
+                    "LoraLoaderModelOnly",
+                    {"model": [model_id, 0], "lora_name": accel_file, "strength_model": _clamp_float(accel_strength, 0.0, 1.5, 1.0)},
+                )
+                eff_cfg, eff_sampler, eff_scheduler = 1.0, "euler", "simple"
+                if steps in (None, "", 0, "0") or eff_steps > 12:
+                    eff_steps = 4 if mode == "4step" else 8
+            else:
+                warnings.append(f"未找到 MOSS {ACCEL_PRESETS[mode]['label']} LoRA，已回退为标准模式。")
+        elif model == "qwen21" and accel_enabled:
+            entry = info.get("qwen_accel", {}).get("8step", {})
+            if entry.get("ready") and entry.get("file"):
+                use_accel, accel_file, accel_used = True, entry["file"], "8step"
+                model_id = add(
+                    "LoraLoaderModelOnly",
+                    {"model": [model_id, 0], "lora_name": accel_file, "strength_model": _clamp_float(accel_strength, 0.0, 1.5, 1.0)},
+                )
+                eff_cfg, eff_sampler, eff_scheduler = 1.0, "euler", "simple"
+                if steps in (None, "", 0, "0") or eff_steps > 12:
+                    eff_steps = 8
+            else:
+                warnings.append("未找到 Qwen 8步 Turbo LoRA，已回退为标准模式。")
+
+        known_loras = set(info.get("loras", []))
+        applied_extra = None
+        req_extra = (extra_lora or "").strip()
+        if req_extra and req_extra != accel_file:
+            if req_extra in known_loras:
+                applied_extra = req_extra
+                model_id = add(
+                    "LoraLoaderModelOnly",
+                    {"model": [model_id, 0], "lora_name": req_extra, "strength_model": _clamp_float(extra_lora_strength, 0.0, 2.0, 0.8)},
+                )
+            else:
+                warnings.append(f"未找到叠加 LoRA：{req_extra}，已跳过加载。")
+
+        req_custom = (custom_lora or "").strip()
+        if req_custom and req_custom != accel_file and req_custom != applied_extra:
+            if req_custom in known_loras:
+                model_id = add(
+                    "LoraLoaderModelOnly",
+                    {"model": [model_id, 0], "lora_name": req_custom, "strength_model": _clamp_float(custom_lora_strength, 0.0, 1.5, 0.8)},
+                )
+            else:
+                warnings.append(f"未找到自训/额外 LoRA：{req_custom}，已跳过加载。")
+
+        if model == "moss" and not use_accel:
+            if check_slg_available() if has_slg is None else bool(has_slg):
+                model_id = add(
+                    "SkipLayerGuidanceDiTSimple",
+                    {"model": [model_id, 0], "double_layers": "", "single_layers": "22", "scale": 3.0, "start_percent": 0.01, "end_percent": 0.15, "rescaling_scale": 0.0},
+                )
+
+        if model == "qwen21":
+            qwen_edit = check_qwen_edit_available() if has_qwen_edit is None else bool(has_qwen_edit)
+            if qwen_edit:
+                resolution = (max(w, h) // 32) * 32
+                if ref_image_name:
+                    load_id = add("LoadImage", {"image": ref_image_name})
+                    te_id = add(
+                        "TextEncodeQwenImage21",
+                        {
+                            "clip": [clip_id, 0],
+                            "prompt": prompt,
+                            "negative_prompt": negative_prompt,
+                            "vae": [vae_id, 0],
+                            "resolution": resolution,
+                            "image_1": [load_id, 0],
+                        },
+                    )
+                    pos_ref, neg_ref, latent_ref = [te_id, 0], [te_id, 1], [te_id, 2]
+                    eff_denoise = 1.0
+                else:
+                    te_id = add(
+                        "TextEncodeQwenImage21",
+                        {
+                            "clip": [clip_id, 0],
+                            "prompt": prompt,
+                            "negative_prompt": negative_prompt,
+                            "vae": [vae_id, 0],
+                            "resolution": resolution,
+                        },
+                    )
+                    latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
+                    pos_ref, neg_ref, latent_ref = [te_id, 0], [te_id, 1], [latent_id, 0]
+            else:
+                pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
+                neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
+                if ref_image_name:
+                    load_id = add("LoadImage", {"image": ref_image_name})
+                    scale_id = add("ImageScale", {"image": [load_id, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"})
+                    latent_id = add("VAEEncode", {"pixels": [scale_id, 0], "vae": [vae_id, 0]})
+                else:
+                    latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
+                pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
         else:
             pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
             neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
@@ -1053,23 +1154,16 @@ def build_workflow(
                 scale_id = add("ImageScale", {"image": [load_id, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"})
                 latent_id = add("VAEEncode", {"pixels": [scale_id, 0], "vae": [vae_id, 0]})
             else:
-                latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
+                latent_id = add("EmptyFlux2LatentImage" if model == "moss" else "EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
             pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
-    else:
-        pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
-        neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
-        if ref_image_name:
-            load_id = add("LoadImage", {"image": ref_image_name})
-            scale_id = add("ImageScale", {"image": [load_id, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"})
-            latent_id = add("VAEEncode", {"pixels": [scale_id, 0], "vae": [vae_id, 0]})
-        else:
-            latent_id = add("EmptyFlux2LatentImage" if model == "moss" else "EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
-        pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
+
+        model_ref = [model_id, 0]
+        vae_ref = [vae_id, 0]
 
     ks_id = add(
         "KSampler",
         {
-            "model": [model_id, 0],
+            "model": model_ref,
             "positive": pos_ref,
             "negative": neg_ref,
             "latent_image": latent_ref,
@@ -1081,10 +1175,10 @@ def build_workflow(
             "denoise": eff_denoise,
         },
     )
-    dec_id = add("VAEDecode", {"samples": [ks_id, 0], "vae": [vae_id, 0]})
+    dec_id = add("VAEDecode", {"samples": [ks_id, 0], "vae": vae_ref})
     add("SaveImage", {"images": [dec_id, 0], "filename_prefix": f"latent_mini_{model}"})
 
-    return wf, {
+    meta: dict[str, Any] = {
         "model": model,
         "width": w,
         "height": h,
@@ -1097,6 +1191,9 @@ def build_workflow(
         "accel_used": accel_used,
         "warnings": warnings,
     }
+    if ckpt_name:
+        meta["checkpoint"] = ckpt_name
+    return wf, meta
 
 
 def _friendly_error(raw: str) -> str:
@@ -1606,10 +1703,10 @@ def generate_km_configs(
         'TEXT_ENCODE = {"memory": "offload", "dtype": "bf16"}',
     ]
 
-    data_py = "# Auto-generated by Latent Mini v5 (data caching config)\n" + "\n".join(shared_lines) + "\n"
+    data_py = "# Auto-generated by Latent Mini v5.1 (data caching config)\n" + "\n".join(shared_lines) + "\n"
 
     train_lines = [
-        "# Auto-generated by Latent Mini v5 (MOSS-Image-SFT LoRA config)",
+        "# Auto-generated by Latent Mini v5.1 (MOSS-Image-SFT LoRA config)",
         f"WEIGHTS = {weights_dir!r}",
         'VARIANT = "sft"',
         f"TRANSFORMER = {transformer!r}",
@@ -2336,7 +2433,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5 · 登录</title>
+<title>Latent Mini v5.1 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2355,7 +2452,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v5</span></div>
+  <div class="brand">Latent Mini <span class="ver">v5.1</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -2383,7 +2480,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5</title>
+<title>Latent Mini v5.1</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2401,7 +2498,8 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.4
 .view-switch{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:5px;margin-bottom:12px}
 .vbtn{border:none;background:transparent;color:var(--mut);font-weight:700;font-size:13px;min-height:40px;border-radius:10px;cursor:pointer;white-space:nowrap;padding:0 4px}
 .vbtn.active{background:rgba(124,140,255,.22);color:#fff}
-.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px}
+.tabs{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-bottom:12px}
+@media(min-width:560px){.tabs{grid-template-columns:repeat(4,1fr)}}
 .seg,.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .seg{margin-top:10px}.grid2{margin-top:10px;gap:9px}
 .tab{border:1px solid var(--line);background:var(--card);color:var(--mut);border-radius:var(--r);padding:10px 8px;cursor:pointer;text-align:left;min-height:58px}
@@ -2506,7 +2604,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5.1</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -2522,9 +2620,15 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 
   <div id="viewGen">
     <div class="tabs">
-      <button class="tab active" id="tabAnima" type="button"><span class="tab-t">Anima Turbo v1.2b</span><span class="tab-s"><span class="dot" id="dotAnima"></span><span id="stAnima">检测中</span></span></button>
-      <button class="tab" id="tabMoss" type="button"><span class="tab-t">MOSS-Image</span><span class="tab-s"><span class="dot" id="dotMoss"></span><span id="stMoss">检测中</span></span></button>
-      <button class="tab" id="tabQwen" type="button"><span class="tab-t">Qwen-Image-2.1</span><span class="tab-s"><span class="dot" id="dotQwen"></span><span id="stQwen">检测中</span></span></button>
+      <button class="tab active" id="tabAnima" type="button" data-model="anima"><span class="tab-t">Anima Turbo v1.2b</span><span class="tab-s"><span class="dot" id="dotAnima"></span><span id="stAnima">检测中</span></span></button>
+      <button class="tab" id="tabMoss" type="button" data-model="moss"><span class="tab-t">MOSS-Image</span><span class="tab-s"><span class="dot" id="dotMoss"></span><span id="stMoss">检测中</span></span></button>
+      <button class="tab" id="tabQwen" type="button" data-model="qwen21"><span class="tab-t">Qwen-Image-2.1</span><span class="tab-s"><span class="dot" id="dotQwen"></span><span id="stQwen">检测中</span></span></button>
+      <button class="tab" id="tabSdxl" type="button" data-model="sdxl"><span class="tab-t">🌸 SDXL/ILL</span><span class="tab-s"><span class="dot" id="dotSdxl"></span><span id="stSdxl">检测中</span></span></button>
+    </div>
+    <div id="sdxlCkptCard" class="card hidden">
+      <div class="lbl">底模 (Checkpoint) <span class="sub" id="sdxlCkptSub">CLIP Skip -2</span></div>
+      <div class="field" style="margin-top:0"><select id="sdxlCkpt"><option value="">检测中...</option></select></div>
+      <div class="tip soft" id="sdxlCkptHint">把 .safetensors 放进 ComfyUI/models/checkpoints/</div>
     </div>
     <section class="card">
       <div class="lbl">提示词 <span class="sub">Prompt</span></div>
@@ -2608,7 +2712,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <details id="advDetails"><summary>高级参数</summary>
         <div class="grid2">
           <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="seed" value="-1"></div>
-          <div class="field" style="margin-top:0"><label>CLIP 类型</label><select id="clipType"><option value="stable_diffusion">stable_diffusion</option><option value="moss_image">moss_image</option><option value="qwen_image">qwen_image</option><option value="flux">flux</option></select></div>
+          <div class="field" style="margin-top:0"><label>CLIP 类型</label><select id="clipType"><option value="stable_diffusion">stable_diffusion</option><option value="moss_image">moss_image</option><option value="qwen_image">qwen_image</option><option value="sdxl">sdxl</option><option value="flux">flux</option></select></div>
           <div class="field" style="margin-top:0"><label>Sampler</label><select id="sampler"><option value="euler">euler</option><option value="euler_ancestral">euler_ancestral</option><option value="er_sde">er_sde</option><option value="dpmpp_2m">dpmpp_2m</option><option value="dpmpp_2m_sde">dpmpp_2m_sde</option><option value="uni_pc">uni_pc</option></select></div>
           <div class="field" style="margin-top:0"><label>Scheduler</label><select id="scheduler"><option value="simple">simple</option><option value="normal">normal</option><option value="karras">karras</option><option value="beta">beta</option><option value="sgm_uniform">sgm_uniform</option></select></div>
         </div>
@@ -2781,14 +2885,24 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 
 <script>
 const $ = id => document.getElementById(id);
+const DEFAULT_NEG_SDXL = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, jpeg artifacts, signature, watermark, blurry";
+const PROMPT_PH_DEFAULT = "描述你想生成的画面...";
+const PROMPT_PH_SDXL = "masterpiece, best quality, amazing quality, very aesthetic, absurdres, 1girl, ...";
+const NEG_PH_DEFAULT = "不希望出现的元素...";
 const DEF = {
   anima: { steps: 10, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "stable_diffusion" },
   moss: { steps: 25, cfg: 2.5, sampler: "er_sde", scheduler: "simple", clip_type: "moss_image" },
-  qwen21: { steps: 25, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "qwen_image" }
+  qwen21: { steps: 25, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "qwen_image" },
+  sdxl: { steps: 28, cfg: 5.5, sampler: "euler_ancestral", scheduler: "karras", clip_type: "sdxl" }
 };
 const state = {
   model: "anima", width: 1024, height: 1024, models: null, accelMode: "8step",
-  saved: { anima: { ...DEF.anima }, moss: { ...DEF.moss }, qwen21: { ...DEF.qwen21 } },
+  saved: {
+    anima: { ...DEF.anima, negative: "" },
+    moss: { ...DEF.moss, negative: "" },
+    qwen21: { ...DEF.qwen21, negative: "" },
+    sdxl: { ...DEF.sdxl, negative: DEFAULT_NEG_SDXL, checkpoint: "" }
+  },
   refB64: null, refOutput: null, lastFile: null, modalFile: null, timer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
   trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
@@ -2832,13 +2946,19 @@ function safeCfg(commit = false) {
   return v;
 }
 function saveCurrentManual() {
-  if (isAccelOn()) return;
-  state.saved[state.model] = {
+  if (isAccelOn()) {
+    if (state.saved[state.model]) state.saved[state.model].negative = $("negPrompt").value;
+    return;
+  }
+  const next = {
     steps: safeSteps(false), cfg: safeCfg(false),
     sampler: $("sampler").value || DEF[state.model].sampler,
     scheduler: $("scheduler").value || DEF[state.model].scheduler,
-    clip_type: $("clipType").value || DEF[state.model].clip_type
+    clip_type: $("clipType").value || DEF[state.model].clip_type,
+    negative: $("negPrompt").value
   };
+  if (state.model === "sdxl") next.checkpoint = $("sdxlCkpt").value || "";
+  state.saved[state.model] = next;
 }
 function syncUI() {
   const steps = safeSteps(false), cfg = safeCfg(false), mossOn = isMossAccelOn(), qwenOn = isQwenAccelOn(), accelOn = mossOn || qwenOn;
@@ -2862,6 +2982,9 @@ function syncUI() {
   const isQwenRef = state.model === "qwen21" && !!(state.refB64 || state.refOutput);
   $("denoiseSub").textContent = isQwenRef ? "Qwen 编辑自动 denoise=1.0" : "";
   $("denoise").classList.toggle("dimmed", isQwenRef);
+  $("clipType").disabled = (state.model === "sdxl");
+  $("prompt").placeholder = state.model === "sdxl" ? PROMPT_PH_SDXL : PROMPT_PH_DEFAULT;
+  $("negPrompt").placeholder = state.model === "sdxl" ? DEFAULT_NEG_SDXL : NEG_PH_DEFAULT;
 }
 function applyParams(p) {
   $("steps").value = Number.isFinite(Number(p.steps)) && Number(p.steps) >= 1 ? Math.round(Number(p.steps)) : DEF[state.model].steps;
@@ -2873,7 +2996,7 @@ function applyParams(p) {
 }
 function applyAccelToggle(on) {
   if (on) {
-    state.saved.moss = { steps: safeSteps(false), cfg: safeCfg(false), sampler: $("sampler").value || DEF.moss.sampler, scheduler: $("scheduler").value || DEF.moss.scheduler, clip_type: $("clipType").value || DEF.moss.clip_type };
+    state.saved.moss = { steps: safeSteps(false), cfg: safeCfg(false), sampler: $("sampler").value || DEF.moss.sampler, scheduler: $("scheduler").value || DEF.moss.scheduler, clip_type: $("clipType").value || DEF.moss.clip_type, negative: $("negPrompt").value };
     applyParams({ steps: accelSteps(state.accelMode), cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: state.saved.moss.clip_type });
   } else {
     applyParams(state.saved.moss || DEF.moss);
@@ -2882,7 +3005,7 @@ function applyAccelToggle(on) {
 function applyQwenAccelToggle(on) {
   if (on) {
     const curSteps = safeSteps(false);
-    state.saved.qwen21 = { steps: curSteps, cfg: safeCfg(false), sampler: $("sampler").value || DEF.qwen21.sampler, scheduler: $("scheduler").value || DEF.qwen21.scheduler, clip_type: $("clipType").value || DEF.qwen21.clip_type };
+    state.saved.qwen21 = { steps: curSteps, cfg: safeCfg(false), sampler: $("sampler").value || DEF.qwen21.sampler, scheduler: $("scheduler").value || DEF.qwen21.scheduler, clip_type: $("clipType").value || DEF.qwen21.clip_type, negative: $("negPrompt").value };
     const nextSteps = (curSteps >= 4 && curSteps <= 12) ? curSteps : 8;
     applyParams({ steps: nextSteps, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: state.saved.qwen21.clip_type });
   } else {
@@ -2907,9 +3030,17 @@ function switchModel(m) {
   $("tabAnima").classList.toggle("active", m === "anima");
   $("tabMoss").classList.toggle("active", m === "moss");
   $("tabQwen").classList.toggle("active", m === "qwen21");
+  $("tabSdxl").classList.toggle("active", m === "sdxl");
   $("accelCard").classList.toggle("hidden", m !== "moss");
   $("mossLoraCard").classList.toggle("hidden", m !== "moss");
   $("qwenAccelCard").classList.toggle("hidden", m !== "qwen21");
+  $("sdxlCkptCard").classList.toggle("hidden", m !== "sdxl");
+  const savedM = state.saved[m] || {};
+  $("negPrompt").value = typeof savedM.negative === "string" ? savedM.negative : (m === "sdxl" ? DEFAULT_NEG_SDXL : "");
+  if (m === "sdxl" && savedM.checkpoint) {
+    const sel = $("sdxlCkpt");
+    if (Array.from(sel.options).some(o => o.value === savedM.checkpoint)) sel.value = savedM.checkpoint;
+  }
   if (m === "moss" && $("accelToggle").checked) {
     applyParams({ steps: accelSteps(state.accelMode), cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: (state.saved.moss && state.saved.moss.clip_type) || DEF.moss.clip_type });
   } else if (m === "qwen21" && $("qwenAccelToggle").checked) {
@@ -2941,13 +3072,34 @@ function populateExtraLoras(list) {
     if (cur && items.includes(cur)) sel.value = cur;
   }
 }
+function populateSdxlCheckpoints(sdxlInfo) {
+  const sel = $("sdxlCkpt"); if (!sel) return;
+  const ckpts = (sdxlInfo && Array.isArray(sdxlInfo.checkpoints)) ? sdxlInfo.checkpoints : [];
+  const prev = (state.saved.sdxl && state.saved.sdxl.checkpoint) || sel.value || "";
+  sel.innerHTML = "";
+  if (ckpts.length === 0) {
+    const opt = document.createElement("option"); opt.value = ""; opt.textContent = "未找到底模"; sel.appendChild(opt);
+    sel.disabled = true;
+    $("sdxlCkptHint").classList.add("show");
+    $("sdxlCkptSub").textContent = "未安装";
+    return;
+  }
+  sel.disabled = false;
+  $("sdxlCkptHint").classList.remove("show");
+  $("sdxlCkptSub").textContent = "CLIP Skip -2 · " + ckpts.length + " 个";
+  ckpts.forEach(c => { const o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o); });
+  if (prev && ckpts.includes(prev)) sel.value = prev;
+  else if (sdxlInfo && sdxlInfo.checkpoint && ckpts.includes(sdxlInfo.checkpoint)) sel.value = sdxlInfo.checkpoint;
+  else sel.value = ckpts[0];
+  state.saved.sdxl.checkpoint = sel.value;
+}
 async function loadModels() {
   try {
     const d = await (await apiFetch("/models")).json();
     state.models = d;
     $("connDot").classList.toggle("ok", !!d.comfy_ok);
     $("connTxt").textContent = d.comfy_ok ? "ComfyUI 在线" : "ComfyUI 离线";
-    for (const [k, dot, st] of [["anima", "dotAnima", "stAnima"], ["moss", "dotMoss", "stMoss"], ["qwen21", "dotQwen", "stQwen"]]) {
+    for (const [k, dot, st] of [["anima", "dotAnima", "stAnima"], ["moss", "dotMoss", "stMoss"], ["qwen21", "dotQwen", "stQwen"], ["sdxl", "dotSdxl", "stSdxl"]]) {
       const ok = !!(d[k] && d[k].ready);
       $(dot).classList.toggle("ok", ok);
       $(st).textContent = ok ? "已就绪" : "未安装";
@@ -2963,6 +3115,7 @@ async function loadModels() {
     $("qwenDot8").classList.toggle("ok", !!(q8 && q8.ready));
     $("qwenBdg8").classList.toggle("ok", !!(q8 && q8.ready));
     populateExtraLoras(d.loras || []);
+    populateSdxlCheckpoints(d.sdxl || null);
     syncUI();
   } catch (e) {
     $("connDot").classList.remove("ok");
@@ -3047,7 +3200,7 @@ function renderInstalled(items) {
       $("extraLora").value = it.name;
       $("advDetails").open = true;
       switchView("gen");
-      showMsg("已选用叠加 LoRA：" + it.name, "ok");
+      showMsg("已选用叠加 LoRA：" + it.name + (state.model === "sdxl" ? "（SDXL/ILL 自动同步 Text Encoder）" : ""), "ok");
       $("advDetails").scrollIntoView({ behavior: "smooth", block: "center" });
     };
     const delBtn = document.createElement("button"); delBtn.type = "button";
@@ -3581,6 +3734,9 @@ $("logoutBtn").onclick = async () => { try { await fetch("/logout", { method: "P
 $("tabAnima").onclick = () => switchModel("anima");
 $("tabMoss").onclick = () => switchModel("moss");
 $("tabQwen").onclick = () => switchModel("qwen21");
+$("tabSdxl").onclick = () => switchModel("sdxl");
+$("sdxlCkpt").onchange = () => { if (state.saved.sdxl) state.saved.sdxl.checkpoint = $("sdxlCkpt").value || ""; };
+$("negPrompt").addEventListener("input", () => { if (state.saved[state.model]) state.saved[state.model].negative = $("negPrompt").value; });
 $("connBtn").onclick = () => { loadModels(); loadGallery(); };
 $("steps").addEventListener("input", () => { saveCurrentManual(); syncUI(); });
 $("steps").addEventListener("blur", () => { safeSteps(true); saveCurrentManual(); syncUI(); });
@@ -3655,7 +3811,8 @@ $("genBtn").onclick = async () => {
       accel_strength: accelStrengthVal, extra_lora: $("extraLora").value || null,
       extra_lora_strength: Number($("extraLoraStr").value),
       custom_lora: state.model === "moss" ? ($("mossCustomLora").value || null) : null,
-      custom_lora_strength: Number($("mossCustomLoraStr").value)
+      custom_lora_strength: Number($("mossCustomLoraStr").value),
+      checkpoint: state.model === "sdxl" ? ($("sdxlCkpt").value || null) : null
     };
     if (state.refB64) payload.ref_image_b64 = state.refB64;
     else if (state.refOutput) payload.ref_output_file = state.refOutput;
@@ -3664,6 +3821,7 @@ $("genBtn").onclick = async () => {
     state.lastFile = d; $("resImg").src = d.image_url; $("openOrig").href = d.image_url; $("dlBtn").href = d.image_url; $("dlBtn").download = d.filename || "output.png"; $("resCard").classList.remove("hidden");
     const tags = [d.width + "×" + d.height, d.steps + "步", "CFG " + d.cfg, (d.sampler || payload.sampler) + "/" + (d.scheduler || payload.scheduler)];
     if (d.accel_used) tags.push("加速 " + d.accel_used);
+    if (d.checkpoint) tags.push("底模 " + d.checkpoint.split("/").pop());
     tags.push("Seed " + d.seed, d.elapsed + "s");
     const meta = $("resMeta"); meta.innerHTML = ""; tags.forEach(t => { const s = document.createElement("span"); s.textContent = t; meta.appendChild(s); });
     if (d.warning) showMsg(d.warning, "warn");
@@ -4366,6 +4524,7 @@ class Handler(BaseHTTPRequestHandler):
                 extra_lora_strength=_clamp_float(req.get("extra_lora_strength"), 0.0, 2.0, 0.8),
                 custom_lora=req.get("custom_lora"),
                 custom_lora_strength=_clamp_float(req.get("custom_lora_strength"), 0.0, 1.5, 0.8),
+                checkpoint=req.get("checkpoint"),
                 models_info=discover_models(check_remote=False),
             )
             img = _submit_and_wait(wf)
@@ -4394,6 +4553,8 @@ class Handler(BaseHTTPRequestHandler):
                 "scheduler": meta["scheduler"],
                 "accel_used": meta["accel_used"],
             }
+            if meta.get("checkpoint"):
+                res["checkpoint"] = meta["checkpoint"]
             if meta["warnings"]:
                 res["warning"] = "；".join(meta["warnings"])
             self._send_json(200, res)
@@ -4406,7 +4567,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
