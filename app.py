@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5.9 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.0 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -124,6 +124,16 @@ MOSS_EDIT_PRESET: dict[str, Any] = {
     "sampler": "euler",
     "scheduler": "normal",
     "edit_format": "Moss-Image-Edit",
+}
+GLB_EXTS = {".glb"}
+HY3D_MV_FILENAME = "hunyuan3d-dit-v2-mv_fp16.safetensors"
+HY3D_MV_URL = "https://hf-mirror.com/Comfy-Org/Hunyuan-3D-2.0/resolve/main/split_files/hunyuan3d-dit-v2-mv_fp16.safetensors"
+MAX_3D_CKPT_BYTES = 12 * 1024 * 1024 * 1024  # 12 GB cap for 3D checkpoints
+HY3D_OUT_SUBDIR = "latent_mini_3d"
+HY3D_QUALITY_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {"label": "快速草稿", "steps": 15, "octree_resolution": 192, "resolution": 3072, "cfg": 7.5},
+    "std": {"label": "标准清晰", "steps": 25, "octree_resolution": 256, "resolution": 3072, "cfg": 7.5},
+    "hq": {"label": "精细建模", "steps": 30, "octree_resolution": 320, "resolution": 4096, "cfg": 7.5},
 }
 
 
@@ -265,6 +275,28 @@ def _match_moss_edit(loras: list[str]) -> dict[str, Any]:
     }
 
 
+def _match_hy3d_mv(ckpts: list[str]) -> dict[str, Any]:
+    f = _pick_first(
+        ckpts,
+        [
+            HY3D_MV_FILENAME,
+            "hunyuan3d-dit-v2-mv",
+            "hunyuan3d_dit_v2_mv",
+            "hy3d-dit-v2-mv",
+            "hunyuan3d-2mv",
+        ],
+    )
+    is_turbo = bool(f and "turbo" in f.lower())
+    return {
+        "ready": bool(f),
+        "file": f,
+        "is_turbo": is_turbo,
+        "download_url": HY3D_MV_URL,
+        "filename": HY3D_MV_FILENAME,
+        "presets": HY3D_QUALITY_PRESETS,
+    }
+
+
 def _http_get_json(url: str, timeout: float = 2.0, headers: dict[str, str] | None = None) -> Any:
     hdrs = {"Accept": "application/json"}
     if headers:
@@ -301,6 +333,16 @@ def check_moss_edit_available(comfy_url: str | None = None) -> bool:
     try:
         data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/TextEncodeMOSSImageEdit", 2.0)
         return isinstance(data, dict) and bool(data)
+    except Exception:
+        return False
+
+
+def check_hy3d_mv_available(comfy_url: str | None = None) -> bool:
+    base = (comfy_url or COMFY_URL).rstrip("/")
+    try:
+        d1 = _http_get_json(f"{base}/object_info/Hunyuan3Dv2ConditioningMultiView", 2.0)
+        d2 = _http_get_json(f"{base}/object_info/SaveGLB", 2.0)
+        return isinstance(d1, dict) and bool(d1) and isinstance(d2, dict) and bool(d2)
     except Exception:
         return False
 
@@ -353,6 +395,7 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
     k_clip = _pick_first(clips, ["qwen3vl_4b", "qwen3_vl_4b", "krea2"], ("8b", "9b", "06b"))
     k_vae = _pick_first(vaes, ["qwen_image_vae", "krea2", "krea"], ("2.1", "2_1", "flux2", "flux_2", "texture_fix"))
 
+    sdxl_ckpts = [c for c in ckpts if "hunyuan3d" not in c.lower() and "hy3d" not in c.lower() and "hunyuan_3d" not in c.lower()]
     comfy_ok = check_comfy_ok(comfy_url) if check_remote else False
     return {
         "anima": {"ready": bool(a_unet and a_clip and a_vae), "unet": a_unet, "clip": a_clip, "vae": a_vae, "defaults": dict(MODEL_DEFAULTS["anima"])},
@@ -368,9 +411,9 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
             "defaults": dict(MODEL_DEFAULTS["krea2"]),
         },
         "sdxl": {
-            "ready": bool(ckpts),
-            "checkpoint": _pick_first(ckpts, ["zuki", "illustrious", "ill", "wai"]) or (ckpts[0] if ckpts else None),
-            "checkpoints": ckpts,
+            "ready": bool(sdxl_ckpts),
+            "checkpoint": _pick_first(sdxl_ckpts, ["zuki", "illustrious", "ill", "wai"]) or (sdxl_ckpts[0] if sdxl_ckpts else None),
+            "checkpoints": sdxl_ckpts,
             "loras": loras,
             "accel": {},
             "defaults": dict(MODEL_DEFAULTS["sdxl"]),
@@ -379,6 +422,10 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
         "moss_edit": {
             **_match_moss_edit(loras),
             "node_ok": (check_moss_edit_available(comfy_url) if (check_remote and comfy_ok) else None),
+        },
+        "hy3d_mv": {
+            **_match_hy3d_mv(ckpts),
+            "node_ok": (check_hy3d_mv_available(comfy_url) if (check_remote and comfy_ok) else None),
         },
         "qwen_accel": _match_qwen_accel(loras),
         "loras": loras,
@@ -810,15 +857,16 @@ def _finalize_lora_upload(part_path: str, dest_dir: str, loras_dir: str, safe_na
     return os.path.getsize(final_path)
 
 
-def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, token: str | None = None) -> None:
+def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, token: str | None = None, max_bytes: int = MAX_LORA_BYTES) -> None:
     part_path = os.path.join(loras_dir, filename + ".part")
     final_path = os.path.join(loras_dir, filename)
     t0 = time.monotonic()
     downloaded = 0
+    lim_gb = max(1, round(max_bytes / (1024 ** 3)))
     try:
         safe_url, _, _ = _validate_public_url(url)
         os.makedirs(loras_dir, exist_ok=True)
-        headers = {"User-Agent": "LatentMini/5.0"}
+        headers = {"User-Agent": "LatentMini/6.0"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(safe_url, headers=headers)
@@ -826,8 +874,8 @@ def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, toke
         with opener.open(req, timeout=30) as resp:
             cl_raw = resp.headers.get("Content-Length")
             total = int(cl_raw) if (cl_raw and cl_raw.isdigit()) else 0
-            if total > MAX_LORA_BYTES:
-                raise ValueError("文件超过 4 GB 上限，已取消下载")
+            if total > max_bytes:
+                raise ValueError(f"文件超过 {lim_gb} GB 上限，已取消下载")
             free = shutil.disk_usage(loras_dir).free
             if total > 0 and free < total + 64 * 1024 * 1024:
                 raise ValueError("磁盘剩余空间不足")
@@ -842,8 +890,8 @@ def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, toke
                     if not chunk:
                         break
                     downloaded += len(chunk)
-                    if downloaded > MAX_LORA_BYTES:
-                        raise ValueError("文件超过 4 GB 上限，已中止下载")
+                    if downloaded > max_bytes:
+                        raise ValueError(f"文件超过 {lim_gb} GB 上限，已中止下载")
                     f.write(chunk)
                     now = time.monotonic()
                     if now - last_report >= 0.25:
@@ -1629,6 +1677,237 @@ def _get_gen_job(job_id: str) -> dict[str, Any] | None:
         res = dict(entry["result"] or {"ok": False, "error": "未知错误"})
         res["status"] = entry["status"]
         return res
+
+
+# ---------------------------------------------------------------------------
+# Multi-view 3D generation (native ComfyUI Hunyuan3D-2mv -> .glb)
+# ---------------------------------------------------------------------------
+
+def _list_3d_outputs(comfy_dir: str | None = None, limit: int = 24) -> list[dict[str, Any]]:
+    out_dir = os.path.join(comfy_dir or COMFY_DIR, "output")
+    if not os.path.isdir(out_dir):
+        return []
+    items: list[dict[str, Any]] = []
+    for root, dirs, files in os.walk(out_dir):
+        rel_root = os.path.relpath(root, out_dir)
+        depth = 0 if rel_root == "." else len(rel_root.split(os.sep))
+        if depth >= 2:
+            dirs[:] = []
+        for name in files:
+            if os.path.splitext(name)[1].lower() not in GLB_EXTS:
+                continue
+            rel = name if rel_root == "." else f"{rel_root.replace(os.sep, '/')}/{name}"
+            full = _resolve_safe_file(out_dir, rel, GLB_EXTS)
+            if not full:
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            items.append({
+                "name": rel,
+                "filename": os.path.basename(full),
+                "url": "/3d/file?name=" + urllib.parse.quote(rel),
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+            })
+    items.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
+    return items[:limit]
+
+
+def build_3d_workflow(
+    views: dict[str, str],
+    steps: int = 25,
+    cfg: float = 7.5,
+    seed: int | str | None = None,
+    octree_resolution: int = 256,
+    resolution: int = 3072,
+    models_info: dict[str, Any] | None = None,
+    has_hy3d: bool | None = None,
+    comfy_dir: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
+    h_info = info.get("hy3d_mv") or {}
+    if not h_info.get("ready") or not h_info.get("file"):
+        raise ValueError(f"未找到多视图 3D 模型（{HY3D_MV_FILENAME}），请先在「🧊 3D 建模」页签点击一键下载（~4.93 GB）。")
+    if not (check_hy3d_mv_available() if has_hy3d is None else bool(has_hy3d)):
+        raise ValueError("当前 ComfyUI 缺少原生 Hunyuan3D 多视图节点（Hunyuan3Dv2ConditioningMultiView / SaveGLB），请确认 ComfyUI 版本。")
+
+    clean_views = {k: str(v).strip() for k, v in (views or {}).items() if k in ("front", "left", "back", "right") and v and str(v).strip()}
+    if not clean_views.get("front"):
+        raise ValueError("请至少上传「正面」参考图。")
+
+    try:
+        eff_steps = max(4, min(60, int(float(steps))))
+    except (TypeError, ValueError):
+        eff_steps = 25
+    eff_cfg = _clamp_float(cfg, 1.0, 15.0, 7.5)
+    try:
+        eff_octree = max(128, min(384, int(round(int(float(octree_resolution)) / 64.0) * 64)))
+    except (TypeError, ValueError):
+        eff_octree = 256
+    try:
+        eff_res = max(1024, min(4096, int(float(resolution))))
+    except (TypeError, ValueError):
+        eff_res = 3072
+
+    if seed in (None, "", -1, "-1"):
+        eff_seed = random.randint(0, 2**32 - 1)
+    else:
+        try:
+            s_int = int(seed)
+            eff_seed = random.randint(0, 2**32 - 1) if s_int < 0 else (s_int % (2**53))
+        except (TypeError, ValueError):
+            eff_seed = random.randint(0, 2**32 - 1)
+
+    wf: dict[str, Any] = {}
+    seq = 1
+
+    def add(class_type: str, inputs: dict[str, Any]) -> str:
+        nonlocal seq
+        nid = str(seq)
+        seq += 1
+        wf[nid] = {"class_type": class_type, "inputs": inputs}
+        return nid
+
+    ckpt_name = str(h_info["file"])
+    ckpt_id = add("ImageOnlyCheckpointLoader", {"ckpt_name": ckpt_name})
+    ms_id = add("ModelSamplingAuraFlow", {"model": [ckpt_id, 0], "sampling": "flow", "shift": 1.0})
+
+    cond_inputs: dict[str, Any] = {}
+    for slot in ("front", "left", "back", "right"):
+        fname = clean_views.get(slot)
+        if not fname:
+            continue
+        load_id = add("LoadImage", {"image": fname})
+        enc_id = add("CLIPVisionEncode", {"clip_vision": [ckpt_id, 1], "crop": "none", "image": [load_id, 0]})
+        cond_inputs[slot] = [enc_id, 0]
+
+    cond_id = add("Hunyuan3Dv2ConditioningMultiView", cond_inputs)
+    lat_id = add("EmptyLatentHunyuan3Dv2", {"batch_size": 1, "resolution": eff_res})
+    ks_id = add(
+        "KSampler",
+        {
+            "model": [ms_id, 0],
+            "positive": [cond_id, 0],
+            "negative": [cond_id, 1],
+            "latent_image": [lat_id, 0],
+            "seed": eff_seed,
+            "steps": eff_steps,
+            "cfg": eff_cfg,
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "denoise": 1.0,
+        },
+    )
+    vae_id = add(
+        "VAEDecodeHunyuan3D",
+        {"samples": [ks_id, 0], "vae": [ckpt_id, 2], "num_chunks": 8000, "octree_resolution": eff_octree},
+    )
+    mesh_id = add("VoxelToMesh", {"voxel": [vae_id, 0], "algorithm": "surface net", "threshold": 0.6})
+    add("SaveGLB", {"mesh": [mesh_id, 0], "filename_prefix": f"{HY3D_OUT_SUBDIR}/hy3d_mv"})
+
+    meta = {
+        "model": "hy3d_mv",
+        "checkpoint": ckpt_name,
+        "views": list(clean_views.keys()),
+        "steps": eff_steps,
+        "cfg": eff_cfg,
+        "seed": eff_seed,
+        "octree_resolution": eff_octree,
+        "resolution": eff_res,
+    }
+    return wf, meta
+
+
+def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float) -> dict[str, str]:
+    body = json.dumps({"prompt": workflow, "client_id": secrets.token_hex(8)}).encode("utf-8")
+    req = urllib.request.Request(f"{COMFY_URL}/prompt", data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(_friendly_error(exc.read().decode("utf-8", errors="replace")[:600])) from exc
+    except Exception as exc:
+        raise RuntimeError(_friendly_error(str(exc))) from exc
+
+    prompt_id = res.get("prompt_id")
+    if not prompt_id:
+        raise RuntimeError(_friendly_error(json.dumps(res, ensure_ascii=False)[:600]))
+
+    deadline = time.monotonic() + max(GEN_TIMEOUT, 480.0)
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        try:
+            hist = _http_get_json(f"{COMFY_URL}/history/{urllib.parse.quote(prompt_id)}", 5.0)
+        except Exception:
+            continue
+        entry = hist.get(prompt_id) if isinstance(hist, dict) else None
+        if not entry:
+            continue
+        status = entry.get("status", {})
+        if status.get("status_str") == "error":
+            msgs = [str(m) for m in status.get("messages", []) if "error" in str(m).lower()]
+            raise RuntimeError(_friendly_error(" | ".join(msgs)[:500] or "3D 生成失败，请检查 ComfyUI 日志。"))
+        # Scan every output bucket (ComfyUI versions may report under '3d', 'mesh', 'gltf', 'files', or 'images')
+        for node_out in entry.get("outputs", {}).values():
+            if not isinstance(node_out, dict):
+                continue
+            for val in node_out.values():
+                if not isinstance(val, list):
+                    continue
+                for item in val:
+                    if isinstance(item, dict) and str(item.get("filename", "")).lower().endswith(".glb"):
+                        return {
+                            "filename": str(item.get("filename", "")),
+                            "subfolder": str(item.get("subfolder", "")),
+                            "type": str(item.get("type", "output")),
+                        }
+        if status.get("completed"):
+            recent = [x for x in _list_3d_outputs(COMFY_DIR, limit=5) if x.get("mtime", 0) >= int(t0_wall) - 2]
+            if recent:
+                rel = recent[0]["name"]
+                sub, _, fn = rel.rpartition("/")
+                return {"filename": fn, "subfolder": sub, "type": "output"}
+            raise RuntimeError("3D 任务已完成但未找到生成的 .glb 文件，请检查 ComfyUI 日志。")
+    raise RuntimeError("3D 生成超时，请检查 ComfyUI 队列与日志。")
+
+
+def _start_3d_job(wf: dict[str, Any], meta: dict[str, Any], t0: float, t0_wall: float) -> str:
+    job_id = secrets.token_hex(8)
+    with _GEN_LOCK:
+        _GEN_JOBS[job_id] = {"status": "running", "created_at": time.monotonic(), "t0": t0, "result": None}
+        _prune_gen_jobs_locked()
+
+    def _worker() -> None:
+        try:
+            glb = _submit_and_wait_3d(wf, t0_wall)
+            fname = glb["filename"]
+            sub = glb["subfolder"].strip("/")
+            rel = f"{sub}/{fname}" if sub else fname
+            out_path = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), rel, GLB_EXTS)
+            size_bytes = os.path.getsize(out_path) if out_path else 0
+            res = {
+                "ok": True,
+                "name": rel,
+                "filename": fname,
+                "url": "/3d/file?name=" + urllib.parse.quote(rel),
+                "size": size_bytes,
+                "elapsed": round(time.monotonic() - t0, 2),
+                **meta,
+            }
+            payload = {"status": "done", "result": res}
+        except Exception as exc:
+            payload = {"status": "error", "result": {"ok": False, "error": _friendly_error(str(exc))}}
+        with _GEN_LOCK:
+            entry = _GEN_JOBS.get(job_id)
+            if entry is not None:
+                entry["status"] = payload["status"]
+                entry["result"] = payload["result"]
+                entry["finished_at"] = time.monotonic()
+
+    threading.Thread(target=_worker, name=f"gen3d-{job_id}", daemon=True).start()
+    return job_id
 
 
 # ---------------------------------------------------------------------------
@@ -2883,7 +3162,7 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.4
 .dot.ok{background:var(--ok);box-shadow:0 0 8px rgba(34,197,94,.6)}
 .dot.warn{background:var(--warn)}
 .nopass{margin-bottom:10px;padding:6px 10px;border-radius:99px;font-size:11px;text-align:center;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d}
-.view-switch{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:5px;margin-bottom:12px}
+.view-switch{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:5px;margin-bottom:12px}
 .vbtn{border:none;background:transparent;color:var(--mut);font-weight:700;font-size:13px;min-height:40px;border-radius:10px;cursor:pointer;white-space:nowrap;padding:0 4px}
 .vbtn.active{background:rgba(124,140,255,.22);color:#fff}
 .tabs{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-bottom:12px}
@@ -3000,7 +3279,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5.9</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.0</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -3010,8 +3289,9 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 
   <div class="view-switch">
     <button class="vbtn active" id="vbtnGen" type="button">🎨 生图</button>
-    <button class="vbtn" id="vbtnLora" type="button">🧩 LoRA 广场</button>
-    <button class="vbtn" id="vbtnTrain" type="button">🧪 训 LoRA</button>
+    <button class="vbtn" id="vbtn3d" type="button">🧊 3D</button>
+    <button class="vbtn" id="vbtnLora" type="button">🧩 LoRA</button>
+    <button class="vbtn" id="vbtnTrain" type="button">🧪 训LoRA</button>
   </div>
 
   <div id="viewGen">
@@ -3340,6 +3620,75 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       </div>
     </section>
   </div>
+
+  <div id="view3d" class="hidden">
+    <div class="msg" id="m3dMsg"></div>
+    <section class="card">
+      <div class="lbl">🧊 三视图转 3D 白模 (.glb) <button class="btn-sm" id="m3dRefreshBtn" type="button" style="min-height:30px;padding:0 10px;font-size:12px">刷新</button></div>
+      <div style="font-size:12px;color:var(--mut)">原生 <b>Hunyuan3D-2mv</b>（免插件、零 CUDA 依赖），专门吃<b>白底正面 / 侧面 / 背面</b>，直接出 <b>.glb</b> 拖进 <b>Godot / Blender</b>！</div>
+      <div class="badges">
+        <span class="badge" id="m3dBdgModel"><span class="dot" id="m3dDotModel"></span><span id="m3dTxtModel">检测中...</span></span>
+        <span class="badge" id="m3dBdgNode"><span class="dot" id="m3dDotNode"></span><span id="m3dTxtNode">节点检测中</span></span>
+        <span class="badge" id="m3dDiskBdg">可用 --</span>
+      </div>
+      <div id="m3dDlWrap" class="hidden" style="margin-top:9px">
+        <button class="btn-sm pri" id="m3dDlBtn" type="button" style="width:100%;min-height:44px">⬇️ 一键下载 3D 多视图模型 (4.93 GB)</button>
+        <div id="m3dDlProgWrap" class="hidden" style="margin-top:7px">
+          <div class="prog"><div class="prog-bar" id="m3dDlBar"></div></div>
+          <div style="font-size:11px;color:var(--mut);margin-top:4px" id="m3dDlTxt">准备下载...</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">✂️ 懒人一键切图 <span class="sub">适合一整张白底三视图</span></div>
+      <label class="file-btn" style="width:100%;justify-content:center;min-height:46px">📷 选一张三视图长图（自动切三瓣并补成白底正方形）<input type="file" id="m3dSheetInput" accept="image/*"></label>
+      <div class="actions" style="margin-top:8px">
+        <button class="btn-sm" id="m3dSwapLB" type="button" style="flex:1">🔄 交换 侧↔背</button>
+        <button class="btn-sm" id="m3dSwapFB" type="button" style="flex:1">↔️ 交换 正↔背</button>
+        <button class="btn-sm" id="m3dClearAll" type="button">清空</button>
+      </div>
+      <div class="tip soft show" style="margin-top:8px">💡 自动按左 / 中 / 右三等分切开，并补成 <b>1024×1024 纯白正方形</b>防止变形。顺序不对就点上面「交换」按钮～</div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">多视角参考图 <span class="sub" id="m3dSlotSub">至少传「正面」</span></div>
+      <div class="edit-grid" id="m3dGrid"></div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">建模质量 <span class="mode-pill on" id="m3dPresetBdg">标准清晰 · 25步 · 256</span></div>
+      <div class="pills" id="m3dPresetPills" style="margin-top:0">
+        <button class="pill" type="button" data-q="fast">⚡ 快速草稿 (15步)</button>
+        <button class="pill active" type="button" data-q="std">💎 标准清晰 (25步)</button>
+        <button class="pill" type="button" data-q="hq">🔥 精细建模 (30步)</button>
+      </div>
+      <details style="margin-top:10px"><summary>高级参数</summary>
+        <div class="grid2" style="margin-top:6px">
+          <div class="field" style="margin-top:0"><label>CFG (建议 5~9)</label><input type="number" id="m3dCfg" min="1" max="15" step="0.5" value="7.5"></div>
+          <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dSeed" value="-1"></div>
+        </div>
+      </details>
+    </section>
+
+    <button class="gen-btn" id="m3dGenBtn" type="button">🧊 生成 3D 白模 (.glb)</button>
+
+    <section class="card hidden" id="m3dResCard">
+      <div class="lbl">✅ 3D 模型生成完成 <span class="badge ok" id="m3dResSize">--</span></div>
+      <div id="m3dResName" style="font-size:13px;font-weight:600;word-break:break-all;margin-bottom:8px"></div>
+      <div class="meta" id="m3dResMeta" style="margin-bottom:10px"></div>
+      <a class="btn-sm pri" id="m3dResDl" download style="width:100%;min-height:46px;font-size:15px">⬇️ 下载 .glb 3D 模型</a>
+      <div class="tip soft show" style="margin-top:9px">
+        🎮 <b>进 Godot</b>：把 <code>.glb</code> 拖进项目文件夹，材质套上三渲二 Shader 就出二次元味了！<br>
+        🦴 <b>主角绑骨骼</b>：想让角色跑起来，把 <code>.glb</code> 传到 <b>mixamo.com</b> 一键自动绑骨，再导回 Godot/Blender～
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">最近生成的 3D 模型 <span class="sub" id="m3dListCount">0</span></div>
+      <div id="m3dListBox"><div class="empty">还没有 3D 模型，传三视图试试看～</div></div>
+    </section>
+  </div>
 </div>
 
 <div class="modal" id="modal">
@@ -3385,6 +3734,7 @@ const state = {
     raw: { ...KREA2_PRESETS.raw, negative: "" }
   },
   refB64: null, refOutput: null, mossEditRefs: [null, null, null, null], mossEditFast: false, mossEditDlTimer: null, lastFile: null, modalFile: null, timer: null,
+  m3dViews: { front: null, left: null, back: null, right: null }, m3dQuality: "std", m3dDlTimer: null, m3dTimer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
   trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
   trPollTimer: null, trDelJobConfirm: false, trDelJobTimer: null, trLastExported: "",
@@ -3625,13 +3975,16 @@ function applyQwenAccelToggle(on) {
   }
 }
 function switchView(v) {
-  const isGen = v === "gen", isLora = v === "lora", isTrain = v === "train";
+  const isGen = v === "gen", is3d = v === "3d", isLora = v === "lora", isTrain = v === "train";
   $("vbtnGen").classList.toggle("active", isGen);
+  $("vbtn3d").classList.toggle("active", is3d);
   $("vbtnLora").classList.toggle("active", isLora);
   $("vbtnTrain").classList.toggle("active", isTrain);
   $("viewGen").classList.toggle("hidden", !isGen);
+  $("view3d").classList.toggle("hidden", !is3d);
   $("viewLora").classList.toggle("hidden", !isLora);
   $("viewTrain").classList.toggle("hidden", !isTrain);
+  if (is3d) load3dList(); else stop3dDlPoll();
   if (isLora) loadLoras(); else stopLoraPoll();
   if (isTrain) { loadTrainInfo(); pollTrainStatus(); } else stopTrainPoll();
 }
@@ -4306,6 +4659,7 @@ async function pollTrainStatus() {
 
 // --- Event bindings ---
 $("vbtnGen").onclick = () => switchView("gen");
+$("vbtn3d").onclick = () => switchView("3d");
 $("vbtnLora").onclick = () => switchView("lora");
 $("vbtnTrain").onclick = () => switchView("train");
 function bindLoraRange(rangeId, numId) {
@@ -4697,7 +5051,254 @@ $("genBtn").onclick = async () => {
   } catch (e) { showMsg("请求失败：" + e.message, "err"); }
   finally { clearInterval(state.timer); btn.disabled = false; syncUI(); }
 };
-renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
+// --- Multi-view 3D (Hunyuan3D-2mv) JS ---
+const M3D_SLOTS = [
+  { key: "front", label: "正面 *" },
+  { key: "left", label: "侧面/左" },
+  { key: "back", label: "背面" },
+  { key: "right", label: "右侧" }
+];
+const M3D_PRESETS = {
+  fast: { label: "快速草稿", steps: 15, octree: 192, res: 3072 },
+  std: { label: "标准清晰", steps: 25, octree: 256, res: 3072 },
+  hq: { label: "精细建模", steps: 30, octree: 320, res: 4096 }
+};
+const show3dMsg = (txt, kind = "err") => { const el = $("m3dMsg"); if (!el) return; el.className = txt ? "msg " + kind : "msg"; el.textContent = txt; };
+function stop3dDlPoll() { if (state.m3dDlTimer) { clearInterval(state.m3dDlTimer); state.m3dDlTimer = null; } }
+function drawPadWhiteSquare(imgEl, sx, sy, sw, sh, outSize = 1024) {
+  const cv = document.createElement("canvas");
+  cv.width = outSize; cv.height = outSize;
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, outSize, outSize);
+  const pad = Math.round(outSize * 0.06);
+  const avail = outSize - pad * 2;
+  const scale = Math.min(avail / Math.max(1, sw), avail / Math.max(1, sh));
+  const dw = Math.max(1, Math.round(sw * scale)), dh = Math.max(1, Math.round(sh * scale));
+  const dx = Math.round((outSize - dw) / 2), dy = Math.round((outSize - dh) / 2);
+  ctx.drawImage(imgEl, sx, sy, sw, sh, dx, dy, dw, dh);
+  return cv.toDataURL("image/png");
+}
+function loadImageFromFile(file) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onerror = () => reject(new Error("读取图片失败"));
+    rd.onload = () => {
+      const im = new Image();
+      im.onerror = () => reject(new Error("解析图片失败"));
+      im.onload = () => resolve(im);
+      im.src = rd.result;
+    };
+    rd.readAsDataURL(file);
+  });
+}
+function renderM3dGrid() {
+  const grid = $("m3dGrid"); if (!grid) return;
+  grid.innerHTML = "";
+  let cnt = 0;
+  for (const s of M3D_SLOTS) {
+    const dataUrl = state.m3dViews[s.key];
+    if (dataUrl) cnt += 1;
+    const slot = document.createElement("div");
+    slot.className = "edit-slot" + (dataUrl ? " filled" : "");
+    const tag = document.createElement("span");
+    tag.className = "edit-tag"; tag.textContent = s.label;
+    slot.appendChild(tag);
+    if (dataUrl) {
+      const im = document.createElement("img");
+      im.src = dataUrl; im.alt = s.label;
+      slot.appendChild(im);
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "edit-del"; del.textContent = "×";
+      del.onclick = ev => { ev.preventDefault(); ev.stopPropagation(); state.m3dViews[s.key] = null; renderM3dGrid(); };
+      slot.appendChild(del);
+    } else {
+      const plus = document.createElement("span"); plus.className = "edit-plus"; plus.textContent = "+";
+      const hint = document.createElement("span"); hint.textContent = s.key === "front" ? "必传" : "可选"; hint.style.marginTop = "2px";
+      slot.appendChild(plus); slot.appendChild(hint);
+    }
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = "image/*";
+    inp.onchange = async ev => {
+      const f = ev.target.files && ev.target.files[0]; if (!f) return;
+      try {
+        const im = await loadImageFromFile(f);
+        state.m3dViews[s.key] = drawPadWhiteSquare(im, 0, 0, im.naturalWidth || im.width, im.naturalHeight || im.height, 1024);
+        renderM3dGrid();
+      } catch (err) {
+        show3dMsg("图片处理失败：" + err.message, "err");
+      }
+    };
+    slot.appendChild(inp);
+    grid.appendChild(slot);
+  }
+  const sub = $("m3dSlotSub");
+  if (sub) sub.textContent = state.m3dViews.front ? ("已传 " + cnt + " 个视角") : "至少传「正面」";
+}
+function render3dList(files) {
+  const box = $("m3dListBox"), cnt = $("m3dListCount");
+  const list = files || [];
+  if (cnt) cnt.textContent = list.length + " 个";
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">还没有 3D 模型，传三视图试试看～</div>';
+    return;
+  }
+  box.innerHTML = "";
+  list.forEach(it => {
+    const row = document.createElement("div"); row.className = "lora-row";
+    const info = document.createElement("div"); info.className = "lora-info";
+    const nm = document.createElement("div"); nm.className = "lora-name"; nm.textContent = it.filename;
+    const sub = document.createElement("div"); sub.className = "lora-sub";
+    const s1 = document.createElement("span"); s1.textContent = fmtSize(it.size);
+    const s2 = document.createElement("span"); s2.textContent = new Date((it.mtime || 0) * 1000).toLocaleString();
+    sub.appendChild(s1); sub.appendChild(s2);
+    info.appendChild(nm); info.appendChild(sub);
+    const acts = document.createElement("div"); acts.className = "lora-acts";
+    const dl = document.createElement("a"); dl.className = "btn-sm pri"; dl.href = it.url; dl.download = it.filename; dl.textContent = "⬇️ 下载";
+    acts.appendChild(dl);
+    row.appendChild(info); row.appendChild(acts);
+    box.appendChild(row);
+  });
+}
+function update3dTaskUI(tasks) {
+  const active = (tasks || []).find(t => t.status === "downloading");
+  const wrap = $("m3dDlProgWrap"), bar = $("m3dDlBar"), txt = $("m3dDlTxt"), btn = $("m3dDlBtn");
+  if (!active) {
+    const errTask = (tasks || [])[0];
+    if (errTask && errTask.status === "error" && errTask.error) {
+      wrap.classList.remove("hidden");
+      txt.textContent = "下载失败：" + errTask.error;
+    }
+    btn.disabled = false;
+    btn.textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)";
+    stop3dDlPoll();
+    return;
+  }
+  wrap.classList.remove("hidden");
+  btn.disabled = true; btn.textContent = "下载中...";
+  const pct = active.total > 0 ? Math.min(100, Math.round((active.downloaded / active.total) * 100)) : 5;
+  bar.style.width = pct + "%";
+  txt.textContent = "下载中 " + pct + "% · " + fmtSize(active.downloaded) + (active.total > 0 ? " / " + fmtSize(active.total) : "") + (active.speed_mbps ? " · " + Number(active.speed_mbps).toFixed(1) + " MB/s" : "");
+  if (!state.m3dDlTimer) {
+    state.m3dDlTimer = setInterval(() => load3dList(true), 1200);
+  }
+}
+async function load3dList(silent = false) {
+  try {
+    const d = await readJsonSafe(await apiFetch("/3d/list"));
+    if (!d.ok) { if (!silent) show3dMsg(d.error || "加载 3D 状态失败", "err"); return; }
+    const h = d.hy3d_mv || {};
+    const mOk = !!h.ready;
+    $("m3dDotModel").classList.toggle("ok", mOk);
+    $("m3dBdgModel").classList.toggle("ok", mOk);
+    $("m3dBdgModel").classList.toggle("warn", !mOk);
+    $("m3dTxtModel").textContent = mOk ? "模型已就绪" : "模型未下载 (4.93GB)";
+    $("m3dDlWrap").classList.toggle("hidden", mOk);
+    const nOk = h.node_ok === true;
+    $("m3dDotNode").classList.toggle("ok", nOk);
+    $("m3dBdgNode").classList.toggle("ok", nOk);
+    $("m3dBdgNode").classList.toggle("warn", h.node_ok === false);
+    $("m3dTxtNode").textContent = nOk ? "3D 节点就绪" : (h.node_ok === false ? "ComfyUI 缺少 3D 节点" : "ComfyUI 离线");
+    $("m3dDiskBdg").textContent = "可用 " + (Number.isFinite(Number(d.disk_free_gb)) ? Number(d.disk_free_gb).toFixed(1) + " GB" : "--");
+    render3dList(d.files || []);
+    update3dTaskUI(d.tasks || []);
+  } catch (e) {
+    if (!silent) show3dMsg("加载 3D 状态失败：" + e.message, "err");
+  }
+}
+$("m3dRefreshBtn").onclick = () => load3dList(false);
+$("m3dDlBtn").onclick = async () => {
+  show3dMsg("");
+  $("m3dDlBtn").disabled = true; $("m3dDlBtn").textContent = "正在启动下载...";
+  $("m3dDlProgWrap").classList.remove("hidden"); $("m3dDlBar").style.width = "2%"; $("m3dDlTxt").textContent = "连接镜像站...";
+  try {
+    const d = await readJsonSafe(await apiFetch("/3d/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }));
+    if (!d.ok) { show3dMsg(d.error || "启动下载失败", "err"); $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)"; return; }
+    if (!state.m3dDlTimer) state.m3dDlTimer = setInterval(() => load3dList(true), 1200);
+  } catch (e) {
+    show3dMsg("下载请求失败：" + e.message, "err");
+    $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)";
+  }
+};
+$("m3dSheetInput").onchange = async e => {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  try {
+    const im = await loadImageFromFile(f);
+    const W = im.naturalWidth || im.width, H = im.naturalHeight || im.height;
+    const third = Math.floor(W / 3);
+    state.m3dViews.front = drawPadWhiteSquare(im, 0, 0, third, H, 1024);
+    state.m3dViews.left = drawPadWhiteSquare(im, third, 0, third, H, 1024);
+    state.m3dViews.back = drawPadWhiteSquare(im, third * 2, 0, W - third * 2, H, 1024);
+    renderM3dGrid();
+    show3dMsg("已自动切好三瓣并补成白底正方形！请确认 正面 / 侧面 / 背面 顺序对不对，不对就点「交换」～", "ok");
+  } catch (err) {
+    show3dMsg("切图失败：" + err.message, "err");
+  } finally {
+    e.target.value = "";
+  }
+};
+$("m3dSwapLB").onclick = () => { const t = state.m3dViews.left; state.m3dViews.left = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
+$("m3dSwapFB").onclick = () => { const t = state.m3dViews.front; state.m3dViews.front = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
+$("m3dClearAll").onclick = () => { state.m3dViews = { front: null, left: null, back: null, right: null }; renderM3dGrid(); show3dMsg(""); };
+$("m3dPresetPills").onclick = e => {
+  const b = e.target.closest(".pill"); if (!b || !b.dataset.q || !M3D_PRESETS[b.dataset.q]) return;
+  state.m3dQuality = b.dataset.q;
+  document.querySelectorAll("#m3dPresetPills .pill").forEach(x => x.classList.toggle("active", x === b));
+  const p = M3D_PRESETS[state.m3dQuality];
+  $("m3dPresetBdg").textContent = p.label + " · " + p.steps + "步 · " + p.octree;
+};
+$("m3dGenBtn").onclick = async () => {
+  show3dMsg("");
+  if (!state.m3dViews.front) { show3dMsg("请至少上传「正面」参考图（或点上面一键切三视图长图）。", "err"); return; }
+  const p = M3D_PRESETS[state.m3dQuality] || M3D_PRESETS.std;
+  const btn = $("m3dGenBtn"), t0 = Date.now();
+  btn.disabled = true; btn.textContent = "建模中... 0s";
+  state.m3dTimer = setInterval(() => { btn.textContent = "建模中... " + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
+  try {
+    const views = {};
+    for (const k of ["front", "left", "back", "right"]) { if (state.m3dViews[k]) views[k] = state.m3dViews[k]; }
+    const payload = {
+      views, steps: p.steps, octree_resolution: p.octree, resolution: p.res,
+      cfg: Number($("m3dCfg").value) || 7.5,
+      seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
+      async: true
+    };
+    let d = await readJsonSafe(await apiFetch("/3d/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
+    if (d.ok && d.status === "running" && d.job_id) {
+      let netErrs = 0;
+      while (true) {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const st = await readJsonSafe(await apiFetch("/generate/status?id=" + encodeURIComponent(d.job_id)));
+          netErrs = 0;
+          if (st.status === "running") continue;
+          d = st;
+          break;
+        } catch (pollErr) {
+          netErrs += 1;
+          if (netErrs >= 6) throw pollErr;
+        }
+      }
+    }
+    if (!d.ok) { show3dMsg(d.error || "3D 生成失败", "err"); return; }
+    $("m3dResCard").classList.remove("hidden");
+    $("m3dResSize").textContent = fmtSize(d.size || 0);
+    $("m3dResName").textContent = d.filename || "model.glb";
+    $("m3dResDl").href = d.url; $("m3dResDl").download = d.filename || "model.glb";
+    const meta = $("m3dResMeta"); meta.innerHTML = "";
+    [(d.views || []).length + " 视角", d.steps + "步", "CFG " + d.cfg, "精度 " + d.octree_resolution, "Seed " + d.seed, d.elapsed + "s"].forEach(t => {
+      const s = document.createElement("span"); s.textContent = t; meta.appendChild(s);
+    });
+    show3dMsg("3D 白模生成成功！点下方按钮下载 .glb 文件～", "ok");
+    load3dList(true);
+  } catch (e) {
+    show3dMsg("请求失败：" + e.message, "err");
+  } finally {
+    clearInterval(state.m3dTimer); btn.disabled = false; btn.textContent = "🧊 生成 3D 白模 (.glb)";
+  }
+};
+renderM3dGrid(); renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
 </script>
 </body>
 </html>
@@ -4853,6 +5454,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
         elif path == "/gallery":
             self._send_json(200, _list_gallery())
+        elif path == "/3d/list":
+            ckpt_dir = os.path.join(COMFY_DIR, "models", "checkpoints")
+            info = discover_models(check_remote=True)
+            tasks = [t for t in _list_tasks() if t.get("source") == "hy3d_mv"]
+            self._send_json(200, {
+                "ok": True,
+                "files": _list_3d_outputs(),
+                "tasks": tasks,
+                "hy3d_mv": info.get("hy3d_mv"),
+                "disk_free_gb": _disk_free_gb(ckpt_dir),
+            })
+        elif path == "/3d/file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            rel_name = qs.get("name", [""])[0]
+            full = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), rel_name, GLB_EXTS)
+            if not full:
+                self._send_json(404, {"ok": False, "error": "3D 文件不存在或路径非法"})
+                return
+            try:
+                sz = os.path.getsize(full)
+                dl_name = os.path.basename(full).replace('"', "_")
+                self.send_response(200)
+                self.send_header("Content-Type", "model/gltf-binary")
+                self.send_header("Content-Length", str(sz))
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(full, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, length=256 * 1024)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
         elif path == "/loras/list":
             self._send_json(200, _list_loras_payload())
         elif path == "/loras/search":
@@ -5515,6 +6147,71 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, _stop_active_train())
             return
 
+        if path == "/3d/download":
+            ckpt_dir = os.path.join(COMFY_DIR, "models", "checkpoints")
+            try:
+                safe_url, _, _ = _validate_public_url(HY3D_MV_URL)
+                tid = _create_task(HY3D_MV_FILENAME, "hy3d_mv")
+                t = threading.Thread(
+                    target=_download_url_worker,
+                    args=(tid, safe_url, HY3D_MV_FILENAME, ckpt_dir, None, MAX_3D_CKPT_BYTES),
+                    daemon=True,
+                )
+                t.start()
+                self._send_json(202, {"ok": True, "task": {"id": tid, "filename": HY3D_MV_FILENAME, "source": "hy3d_mv", "status": "downloading"}})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/3d/generate":
+            req = self._read_json_obj()
+            if req is None:
+                return
+            t0 = time.monotonic()
+            t0_wall = time.time()
+            try:
+                in_dir = os.path.join(COMFY_DIR, "input")
+                saved_views: dict[str, str] = {}
+                raw_views = req.get("views") if isinstance(req.get("views"), dict) else {}
+                for slot in ("front", "left", "back", "right"):
+                    b64 = raw_views.get(slot)
+                    if b64 and isinstance(b64, str):
+                        saved_views[slot] = _save_ref_b64(b64, in_dir)
+                wf, meta = build_3d_workflow(
+                    views=saved_views,
+                    steps=req.get("steps", 25),
+                    cfg=req.get("cfg", 7.5),
+                    seed=req.get("seed", -1),
+                    octree_resolution=req.get("octree_resolution", 256),
+                    resolution=req.get("resolution", 3072),
+                    models_info=discover_models(check_remote=False),
+                )
+                if bool(req.get("async", True)):
+                    job_id = _start_3d_job(wf, meta, t0, t0_wall)
+                    self._send_json(200, {"ok": True, "status": "running", "job_id": job_id})
+                    return
+                glb = _submit_and_wait_3d(wf, t0_wall)
+                fname = glb["filename"]
+                sub = glb["subfolder"].strip("/")
+                rel = f"{sub}/{fname}" if sub else fname
+                out_path = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), rel, GLB_EXTS)
+                self._send_json(200, {
+                    "ok": True,
+                    "name": rel,
+                    "filename": fname,
+                    "url": "/3d/file?name=" + urllib.parse.quote(rel),
+                    "size": os.path.getsize(out_path) if out_path else 0,
+                    "elapsed": round(time.monotonic() - t0, 2),
+                    **meta,
+                })
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": _friendly_error(str(exc))})
+            return
+
         if path != "/generate":
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
@@ -5591,7 +6288,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5.9 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.0 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
