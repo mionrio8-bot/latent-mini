@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5.3 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v5.4 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -312,7 +312,9 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
     z_clip = _pick_first(clips, ["qwen_3_4b", "qwen3_4b"], ("vl", "06b", "9b", "8b"))
     z_vae = _pick_first(vaes, ["ae.safetensors", "z_image", "zimage"], ("flux2", "flux_2", "qwen_image", "2.1", "2_1"))
 
-    k_unet = _pick_prefer_bf16(unets, ["krea2_turbo", "krea2", "krea_2"])
+    k_turbo = _pick_prefer_bf16(unets, ["krea2_turbo", "krea_2_turbo"])
+    k_raw = _pick_prefer_bf16(unets, ["krea2_raw", "krea_2_raw"])
+    k_unet = k_turbo or k_raw or _pick_prefer_bf16(unets, ["krea2", "krea_2"])
     k_clip = _pick_first(clips, ["qwen3vl_4b", "qwen3_vl_4b", "krea2"], ("8b", "9b", "06b"))
     k_vae = _pick_first(vaes, ["qwen_image_vae", "krea2", "krea"], ("2.1", "2_1", "flux2", "flux_2", "texture_fix"))
 
@@ -321,7 +323,14 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
         "moss": {"ready": bool(m_unet and m_clip and m_vae), "unet": m_unet, "clip": m_clip, "vae": m_vae, "defaults": dict(MODEL_DEFAULTS["moss"])},
         "qwen21": {"ready": bool(q_unet and q_clip and q_vae), "unet": q_unet, "clip": q_clip, "vae": q_vae, "defaults": dict(MODEL_DEFAULTS["qwen21"])},
         "zimage": {"ready": bool(z_unet and z_clip and z_vae), "unet": z_unet, "clip": z_clip, "vae": z_vae, "defaults": dict(MODEL_DEFAULTS["zimage"])},
-        "krea2": {"ready": bool(k_unet and k_clip and k_vae), "unet": k_unet, "clip": k_clip, "vae": k_vae, "defaults": dict(MODEL_DEFAULTS["krea2"])},
+        "krea2": {
+            "ready": bool(k_unet and k_clip and k_vae),
+            "unet": k_unet,
+            "clip": k_clip,
+            "vae": k_vae,
+            "variants": {"turbo": k_turbo, "raw": k_raw},
+            "defaults": dict(MODEL_DEFAULTS["krea2"]),
+        },
         "sdxl": {
             "ready": bool(ckpts),
             "checkpoint": _pick_first(ckpts, ["zuki", "illustrious", "ill", "wai"]) or (ckpts[0] if ckpts else None),
@@ -925,6 +934,7 @@ def build_workflow(
     custom_lora: str | None = None,
     custom_lora_strength: float = 0.8,
     checkpoint: str | None = None,
+    krea2_variant: str = "turbo",
     models_info: dict[str, Any] | None = None,
     has_slg: bool | None = None,
     has_qwen_edit: bool | None = None,
@@ -935,6 +945,7 @@ def build_workflow(
     info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
     m_info = info[model]
     ckpt_name: str | None = None
+    krea2_variant_used: str | None = None
     if model == "sdxl":
         ckpts = [str(c).replace("\\", "/") for c in (m_info.get("checkpoints") or [])]
         req_ckpt = (checkpoint or "").strip() if checkpoint is not None else ""
@@ -1053,7 +1064,22 @@ def build_workflow(
             latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
         pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
     else:
-        model_id = add("UNETLoader", {"unet_name": m_info["unet"], "weight_dtype": "default"})
+        unet_name = m_info["unet"]
+        if model == "krea2":
+            req_var = "raw" if str(krea2_variant or "turbo").strip().lower() == "raw" else "turbo"
+            variants = m_info.get("variants") or {}
+            if variants.get(req_var):
+                unet_name = variants[req_var]
+                krea2_variant_used = req_var
+            else:
+                other_var = "turbo" if req_var == "raw" else "raw"
+                if variants.get(other_var):
+                    unet_name = variants[other_var]
+                    krea2_variant_used = other_var
+                    warnings.append(f"未找到 Krea 2 {req_var.upper()} 权重，已自动回退为 {other_var.upper()}。")
+                else:
+                    krea2_variant_used = "raw" if "raw" in str(unet_name).lower() else "turbo"
+        model_id = add("UNETLoader", {"unet_name": unet_name, "weight_dtype": "default"})
         clip_id = add("CLIPLoader", {"clip_name": m_info["clip"], "type": eff_clip_type})
         vae_id = add("VAELoader", {"vae_name": m_info["vae"]})
 
@@ -1221,6 +1247,8 @@ def build_workflow(
     }
     if ckpt_name:
         meta["checkpoint"] = ckpt_name
+    if krea2_variant_used:
+        meta["krea2_variant"] = krea2_variant_used
     return wf, meta
 
 
@@ -1304,6 +1332,8 @@ def _build_gen_result(img: dict[str, str], meta: dict[str, Any], t0: float) -> d
     }
     if meta.get("checkpoint"):
         res["checkpoint"] = meta["checkpoint"]
+    if meta.get("krea2_variant"):
+        res["krea2_variant"] = meta["krea2_variant"]
     if meta["warnings"]:
         res["warning"] = "；".join(meta["warnings"])
     return res
@@ -1817,10 +1847,10 @@ def generate_km_configs(
         'TEXT_ENCODE = {"memory": "offload", "dtype": "bf16"}',
     ]
 
-    data_py = "# Auto-generated by Latent Mini v5.3 (data caching config)\n" + "\n".join(shared_lines) + "\n"
+    data_py = "# Auto-generated by Latent Mini v5.4 (data caching config)\n" + "\n".join(shared_lines) + "\n"
 
     train_lines = [
-        "# Auto-generated by Latent Mini v5.3 (MOSS-Image-SFT LoRA config)",
+        "# Auto-generated by Latent Mini v5.4 (MOSS-Image-SFT LoRA config)",
         f"WEIGHTS = {weights_dir!r}",
         'VARIANT = "sft"',
         f"TRANSFORMER = {transformer!r}",
@@ -2547,7 +2577,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.3 · 登录</title>
+<title>Latent Mini v5.4 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2566,7 +2596,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v5.3</span></div>
+  <div class="brand">Latent Mini <span class="ver">v5.4</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -2594,7 +2624,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.3</title>
+<title>Latent Mini v5.4</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2718,7 +2748,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5.3</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5.4</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -2746,6 +2776,18 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <div class="field" style="margin-top:0"><select id="sdxlCkpt"><option value="">检测中...</option></select></div>
       <div class="tip soft" id="sdxlCkptHint">把 .safetensors 放进 ComfyUI/models/checkpoints/</div>
     </div>
+    <section class="card hidden" id="krea2VariantCard">
+      <div class="lbl">🎨 Krea 2 版本切换 <span class="sub" id="krea2VarSub">速成版 / 精修原版</span></div>
+      <div class="badges" style="margin-top:0">
+        <span class="badge" id="kreaBdgTurbo"><span class="dot" id="kreaDotTurbo"></span>Turbo 速成 (8步)</span>
+        <span class="badge" id="kreaBdgRaw"><span class="dot" id="kreaDotRaw"></span>RAW 精修 (52步)</span>
+      </div>
+      <div class="seg">
+        <button type="button" id="kreaTurboBtn" class="active">⚡ Turbo 速成 (8步)</button>
+        <button type="button" id="kreaRawBtn">💎 RAW 精修 (52步)</button>
+      </div>
+      <div class="tip soft" id="krea2VarHint">💡 RAW 为未蒸馏原版，默认 52 步 / CFG 3.5（支持反向词，适合真人摄影与精细纹理）</div>
+    </section>
     <section class="card">
       <div class="lbl">提示词 <span class="sub">Prompt</span></div>
       <textarea id="prompt" placeholder="描述你想生成的画面..."></textarea>
@@ -3015,8 +3057,12 @@ const DEF = {
   zimage: { steps: 8, cfg: 1.0, sampler: "res_multistep", scheduler: "simple", clip_type: "lumina2" },
   krea2: { steps: 8, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "krea2" }
 };
+const KREA2_PRESETS = {
+  turbo: { steps: 8, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "krea2" },
+  raw: { steps: 52, cfg: 3.5, sampler: "euler", scheduler: "simple", clip_type: "krea2" }
+};
 const state = {
-  model: "anima", width: 1024, height: 1024, models: null, accelMode: "8step",
+  model: "anima", width: 1024, height: 1024, models: null, accelMode: "8step", krea2Variant: "turbo",
   saved: {
     anima: { ...DEF.anima, negative: "" },
     moss: { ...DEF.moss, negative: "" },
@@ -3024,6 +3070,10 @@ const state = {
     sdxl: { ...DEF.sdxl, negative: DEFAULT_NEG_SDXL, checkpoint: "" },
     zimage: { ...DEF.zimage, negative: "" },
     krea2: { ...DEF.krea2, negative: "" }
+  },
+  savedKrea2: {
+    turbo: { ...KREA2_PRESETS.turbo, negative: "" },
+    raw: { ...KREA2_PRESETS.raw, negative: "" }
   },
   refB64: null, refOutput: null, lastFile: null, modalFile: null, timer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
@@ -3081,6 +3131,21 @@ function saveCurrentManual() {
   };
   if (state.model === "sdxl") next.checkpoint = $("sdxlCkpt").value || "";
   state.saved[state.model] = next;
+  if (state.model === "krea2") state.savedKrea2[state.krea2Variant] = { ...next };
+}
+function setKrea2Variant(v) {
+  const nextVar = v === "raw" ? "raw" : "turbo";
+  if (state.model === "krea2") saveCurrentManual();
+  state.krea2Variant = nextVar;
+  $("kreaTurboBtn").classList.toggle("active", nextVar === "turbo");
+  $("kreaRawBtn").classList.toggle("active", nextVar === "raw");
+  if (state.model === "krea2") {
+    const p = state.savedKrea2[nextVar] || KREA2_PRESETS[nextVar];
+    $("negPrompt").value = typeof p.negative === "string" ? p.negative : "";
+    applyParams(p);
+  } else {
+    syncUI();
+  }
 }
 function syncUI() {
   const steps = safeSteps(false), cfg = safeCfg(false), mossOn = isMossAccelOn(), qwenOn = isQwenAccelOn(), accelOn = mossOn || qwenOn;
@@ -3091,8 +3156,12 @@ function syncUI() {
   document.querySelectorAll("#stepPills .pill").forEach(b => b.classList.toggle("active", Number(b.dataset.s) === steps));
   const badge = $("paramBadge");
   badge.classList.toggle("on", accelOn);
-  const modeTxt = mossOn ? ("加速 " + (state.accelMode === "4step" ? "4步" : "8步")) : (qwenOn ? "加速 8步 Turbo" : "标准模式");
+  const modeTxt = mossOn ? ("加速 " + (state.accelMode === "4step" ? "4步" : "8步")) : (qwenOn ? "加速 8步 Turbo" : (state.model === "krea2" ? (state.krea2Variant === "raw" ? "RAW 精修" : "Turbo 速成") : "标准模式"));
   badge.textContent = modeTxt + " · " + steps + "步 · CFG " + cfg;
+  $("kreaTurboBtn").classList.toggle("active", state.krea2Variant === "turbo");
+  $("kreaRawBtn").classList.toggle("active", state.krea2Variant === "raw");
+  $("krea2VarSub").textContent = state.krea2Variant === "raw" ? "当前：RAW 精修" : "当前：Turbo 速成";
+  $("krea2VarHint").classList.toggle("show", state.model === "krea2");
   $("accelControls").classList.toggle("accel-off", !mossOn);
   $("accelHint").textContent = mossOn ? "已启用 · 自动设 CFG=1.0 / Euler" : "（开启上方开关后生效）";
   $("accelCtrlSub").textContent = mossOn ? "已生效" : "未启用";
@@ -3159,7 +3228,8 @@ function switchModel(m) {
   $("mossLoraCard").classList.toggle("hidden", m !== "moss");
   $("qwenAccelCard").classList.toggle("hidden", m !== "qwen21");
   $("sdxlCkptCard").classList.toggle("hidden", m !== "sdxl");
-  const savedM = state.saved[m] || {};
+  $("krea2VariantCard").classList.toggle("hidden", m !== "krea2");
+  const savedM = m === "krea2" ? (state.savedKrea2[state.krea2Variant] || KREA2_PRESETS[state.krea2Variant]) : (state.saved[m] || {});
   $("negPrompt").value = typeof savedM.negative === "string" ? savedM.negative : (m === "sdxl" ? DEFAULT_NEG_SDXL : "");
   if (m === "sdxl" && savedM.checkpoint) {
     const sel = $("sdxlCkpt");
@@ -3170,6 +3240,8 @@ function switchModel(m) {
   } else if (m === "qwen21" && $("qwenAccelToggle").checked) {
     const s = (state.saved.qwen21 && state.saved.qwen21.steps) || 8;
     applyParams({ steps: (s >= 4 && s <= 12) ? s : 8, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: (state.saved.qwen21 && state.saved.qwen21.clip_type) || DEF.qwen21.clip_type });
+  } else if (m === "krea2") {
+    applyParams(state.savedKrea2[state.krea2Variant] || KREA2_PRESETS[state.krea2Variant]);
   } else {
     applyParams(state.saved[m] || DEF[m]);
   }
@@ -3238,6 +3310,16 @@ async function loadModels() {
     const q8 = d.qwen_accel && d.qwen_accel["8step"];
     $("qwenDot8").classList.toggle("ok", !!(q8 && q8.ready));
     $("qwenBdg8").classList.toggle("ok", !!(q8 && q8.ready));
+    const kv = (d.krea2 && d.krea2.variants) || {};
+    const ktOk = !!kv.turbo, krOk = !!kv.raw;
+    $("kreaDotTurbo").classList.toggle("ok", ktOk); $("kreaBdgTurbo").classList.toggle("ok", ktOk);
+    $("kreaDotRaw").classList.toggle("ok", krOk); $("kreaBdgRaw").classList.toggle("ok", krOk);
+    $("kreaTurboBtn").disabled = !ktOk;
+    $("kreaRawBtn").disabled = !krOk;
+    if (krOk && !ktOk) state.krea2Variant = "raw";
+    else if (ktOk && !krOk) state.krea2Variant = "turbo";
+    $("kreaTurboBtn").classList.toggle("active", state.krea2Variant === "turbo");
+    $("kreaRawBtn").classList.toggle("active", state.krea2Variant === "raw");
     populateExtraLoras(d.loras || []);
     populateSdxlCheckpoints(d.sdxl || null);
     syncUI();
@@ -3861,6 +3943,8 @@ $("tabQwen").onclick = () => switchModel("qwen21");
 $("tabSdxl").onclick = () => switchModel("sdxl");
 $("tabZimg").onclick = () => switchModel("zimage");
 $("tabKrea2").onclick = () => switchModel("krea2");
+$("kreaTurboBtn").onclick = () => setKrea2Variant("turbo");
+$("kreaRawBtn").onclick = () => setKrea2Variant("raw");
 $("sdxlCkpt").onchange = () => { if (state.saved.sdxl) state.saved.sdxl.checkpoint = $("sdxlCkpt").value || ""; };
 $("negPrompt").addEventListener("input", () => { if (state.saved[state.model]) state.saved[state.model].negative = $("negPrompt").value; });
 $("connBtn").onclick = () => { loadModels(); loadGallery(); };
@@ -3951,6 +4035,7 @@ $("genBtn").onclick = async () => {
       custom_lora: state.model === "moss" ? ($("mossCustomLora").value || null) : null,
       custom_lora_strength: Number($("mossCustomLoraStr").value),
       checkpoint: state.model === "sdxl" ? ($("sdxlCkpt").value || null) : null,
+      krea2_variant: state.model === "krea2" ? state.krea2Variant : undefined,
       async: true
     };
     if (state.refB64) payload.ref_image_b64 = state.refB64;
@@ -3976,6 +4061,7 @@ $("genBtn").onclick = async () => {
     state.lastFile = d; $("resImg").src = d.image_url; $("openOrig").href = d.image_url; $("dlBtn").href = d.image_url; $("dlBtn").download = d.filename || "output.png"; $("resCard").classList.remove("hidden");
     const tags = [d.width + "×" + d.height, d.steps + "步", "CFG " + d.cfg, (d.sampler || payload.sampler) + "/" + (d.scheduler || payload.scheduler)];
     if (d.accel_used) tags.push("加速 " + d.accel_used);
+    if (d.krea2_variant) tags.push("Krea2 " + (d.krea2_variant === "raw" ? "RAW 精修" : "Turbo 速成"));
     if (d.checkpoint) tags.push("底模 " + d.checkpoint.split("/").pop());
     tags.push("Seed " + d.seed, d.elapsed + "s");
     const meta = $("resMeta"); meta.innerHTML = ""; tags.forEach(t => { const s = document.createElement("span"); s.textContent = t; meta.appendChild(s); });
@@ -4688,6 +4774,7 @@ class Handler(BaseHTTPRequestHandler):
                 custom_lora=req.get("custom_lora"),
                 custom_lora_strength=_clamp_float(req.get("custom_lora_strength"), 0.0, 1.5, 0.8),
                 checkpoint=req.get("checkpoint"),
+                krea2_variant=str(req.get("krea2_variant") or "turbo"),
                 models_info=discover_models(check_remote=False),
             )
             if bool(req.get("async", False)):
@@ -4705,7 +4792,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5.3 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5.4 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
