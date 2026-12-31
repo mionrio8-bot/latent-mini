@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Latent Mini v5.7 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
+# Latent Mini v5.8 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
 # 分工：
 #   - 持久盘 /workspace (25 GB)：app.py、start.sh、my_loras/、train_datasets/
-#   - 系统盘 /opt/ComfyUI/models (上限 190 GB)：Anima + ZUKI v6.0 + MOSS + Z-Image Turbo + Krea 2 Turbo (可选 RAW)
+#   - 系统盘 /opt/ComfyUI/models (上限 190 GB)：Anima + ZUKI v6.0 + MOSS (+ Edit LoRA) + Z-Image Turbo + Krea 2 Turbo (可选 RAW)
 # 用法：
 #   MINI_PASS="你的密码" bash /workspace/start.sh
 # 可选环境变量：
 #   WITH_MOSS=0          跳过下载 MOSS-Image-SFT 全家桶
+#   WITH_MOSS_EDIT=0     跳过下载 MOSS 参考图改图 LoRA (~297 MB)
 #   WITH_ZIMAGE=0        跳过下载 Z-Image Turbo (~20.7 GB)
 #   WITH_KREA2=0         跳过下载 Krea 2 Turbo (~35.2 GB，复用 Anima VAE)
 #   WITH_KREA2_RAW=1     额外下载 Krea 2 RAW 精修原版 (~26.3 GB，复用 Qwen3-VL-4B 与 Anima VAE)
@@ -15,12 +16,13 @@
 
 set -euo pipefail
 
-APP_SHA="${APP_SHA:-285cc6ce0d9cf9df2c7f89c7ce720c4078fd7811}"
+APP_SHA="${APP_SHA:-c3e205aa821dbf37f654348b541f65cbf1c8ed04}"
 APP_URL="https://gh-proxy.org/https://raw.githubusercontent.com/mionrio8-bot/latent-mini/${APP_SHA}/app.py"
 APP_PATH="/workspace/app.py"
 APP_LOG="/workspace/app.log"
 MY_LORAS_DIR="/workspace/my_loras"
 WITH_MOSS="${WITH_MOSS:-1}"
+WITH_MOSS_EDIT="${WITH_MOSS_EDIT:-1}"
 WITH_ZIMAGE="${WITH_ZIMAGE:-1}"
 WITH_KREA2="${WITH_KREA2:-1}"
 WITH_KREA2_RAW="${WITH_KREA2_RAW:-0}"
@@ -63,9 +65,10 @@ mkdir -p \
   "$MY_LORAS_DIR" \
   /workspace/train_datasets
 
-echo "=== Latent Mini v5.7 一键启动 ==="
+echo "=== Latent Mini v5.8 一键启动 ==="
 echo "COMFY_DIR      : ${COMFY_DIR}"
 echo "WITH_MOSS      : ${WITH_MOSS}"
+echo "WITH_MOSS_EDIT : ${WITH_MOSS_EDIT}"
 echo "WITH_ZIMAGE    : ${WITH_ZIMAGE}"
 echo "WITH_KREA2     : ${WITH_KREA2}"
 echo "WITH_KREA2_RAW : ${WITH_KREA2_RAW}"
@@ -150,6 +153,11 @@ if [[ "$WITH_MOSS" == "1" ]]; then
   dl "$M/loras/moss_sft_4step_v2.safetensors" \
      "${HF_MIRROR}/akhaliq/MOSS-Image-SFT-4-steps/resolve/main/moss_image_sft_4step_v2.0.safetensors" \
      500000000 "MOSS 4-step Turbo v2 LoRA"
+  if [[ "$WITH_MOSS_EDIT" == "1" ]]; then
+    dl "$M/loras/moss_image_edit_lora_rank_64_bf16.safetensors" \
+       "${HF_MIRROR}/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors" \
+       250000000 "MOSS-Image Edit LoRA (~297 MB)"
+  fi
 else
   echo "--- [3/5] 已跳过 MOSS-Image-SFT (WITH_MOSS=0) ---"
 fi
@@ -225,8 +233,8 @@ if ! curl -sf --max-time 2 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; t
   fi
 fi
 
-# 8. 重启 Latent Mini v5.7
-echo ">>> 启动 Latent Mini v5.7 (127.0.0.1:7860) ..."
+# 8. 重启 Latent Mini v5.8
+echo ">>> 启动 Latent Mini v5.8 (127.0.0.1:7860) ..."
 pkill -f "/workspace/app.py" 2>/dev/null || true
 sleep 1
 nohup python3 "$APP_PATH" > "$APP_LOG" 2>&1 < /dev/null &
