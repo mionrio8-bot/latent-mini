@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.1.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.2 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -134,6 +134,7 @@ HY3D_QUALITY_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {"label": "快速草稿", "steps": 15, "octree_resolution": 192, "resolution": 3072, "cfg": 7.5},
     "std": {"label": "标准清晰", "steps": 25, "octree_resolution": 256, "resolution": 3072, "cfg": 7.5},
     "hq": {"label": "精细建模", "steps": 30, "octree_resolution": 320, "resolution": 4096, "cfg": 7.5},
+    "ultra": {"label": "超精测试", "steps": 40, "octree_resolution": 512, "resolution": 4096, "cfg": 5.5},
 }
 
 
@@ -1800,7 +1801,7 @@ def build_3d_workflow(
         eff_steps = 25
     eff_cfg = _clamp_float(cfg, 1.0, 15.0, 7.5)
     try:
-        eff_octree = max(128, min(384, int(round(int(float(octree_resolution)) / 64.0) * 64)))
+        eff_octree = max(128, min(512, int(round(int(float(octree_resolution)) / 64.0) * 64)))
     except (TypeError, ValueError):
         eff_octree = 256
     try:
@@ -3383,7 +3384,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.1.1</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.2</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -3762,15 +3763,20 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
     </section>
 
     <section class="card">
-      <div class="lbl">建模质量 <span class="mode-pill on" id="m3dPresetBdg">标准清晰 · 25步 · 256</span></div>
+      <div class="lbl">建模质量 <span class="mode-pill on" id="m3dPresetBdg">标准清晰 · 25步 · 256 · CFG 7.5</span></div>
       <div class="pills" id="m3dPresetPills" style="margin-top:0">
         <button class="pill" type="button" data-q="fast">⚡ 快速草稿 (15步)</button>
         <button class="pill active" type="button" data-q="std">💎 标准清晰 (25步)</button>
         <button class="pill" type="button" data-q="hq">🔥 精细建模 (30步)</button>
+        <button class="pill" type="button" data-q="ultra">👑 超精测试 (40步·512)</button>
       </div>
       <details style="margin-top:10px"><summary>高级参数</summary>
         <div class="grid2" style="margin-top:6px">
-          <div class="field" style="margin-top:0"><label>CFG (建议 5~9)</label><input type="number" id="m3dCfg" min="1" max="15" step="0.5" value="7.5"></div>
+          <div class="field" style="margin-top:0"><label>采样步数 (4~60)</label><input type="number" id="m3dSteps" min="4" max="60" step="1" value="25"></div>
+          <div class="field" style="margin-top:0"><label>几何精度 (Octree)</label><select id="m3dOctree"><option value="192">192 (草稿)</option><option value="256" selected>256 (标准)</option><option value="320">320 (精细)</option><option value="384">384 (稳妥高精)</option><option value="512">512 (拉满·较慢)</option></select></div>
+        </div>
+        <div class="grid2" style="margin-top:6px">
+          <div class="field" style="margin-top:0"><label>CFG (建议 5~7.5)</label><input type="number" id="m3dCfg" min="1" max="15" step="0.5" value="7.5"></div>
           <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dSeed" value="-1"></div>
         </div>
       </details>
@@ -3786,10 +3792,10 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       </div>
       <div id="m3dPaintControls" class="accel-off" style="margin-top:10px">
         <div class="grid2">
-          <div class="field" style="margin-top:0"><label>贴图分辨率</label><select id="m3dTexSize"><option value="1024">1024 (轻量)</option><option value="2048" selected>2048 (推荐)</option><option value="4096">4096 (超清)</option></select></div>
-          <div class="field" style="margin-top:0"><label>减面目标面数</label><select id="m3dFaces"><option value="20000">20000 (轻量)</option><option value="40000" selected>40000 (游戏推荐)</option><option value="80000">80000 (精细)</option><option value="0">0 (不减面)</option></select></div>
+          <div class="field" style="margin-top:0"><label>贴图分辨率</label><select id="m3dTexSize"><option value="1024">1024 (轻量)</option><option value="2048" selected>2048 (推荐·不缩放)</option><option value="4096">4096 (超清)</option></select></div>
+          <div class="field" style="margin-top:0"><label>减面目标面数</label><select id="m3dFaces"><option value="20000">20000 (轻量)</option><option value="40000" selected>40000 (游戏推荐)</option><option value="80000">80000 (精细)</option><option value="150000">150000 (二次元精模)</option><option value="200000">200000 (超高面)</option><option value="0">0 (不减面·UV较慢)</option></select></div>
         </div>
-        <div class="tip soft show" style="margin-top:8px">💡 首次开启会自动下载 <b>~9 GB</b> 上色模型（看终端进度，可能要几分钟）；之后同款显卡约 <b>25 秒</b>刷好 2048 贴图！<br>⚠️ 如果上面提示「需重启 ComfyUI」，先重启一下 ComfyUI 再刷新网页～</div>
+        <div class="tip soft show" style="margin-top:8px">💡 已关闭贴图降采样（<code>downsample=false</code>），选 2048 导出的就是满血 2048！<br>⚠️ 首次开启会自动下载 <b>~9 GB</b> 上色模型；<b>512 精度 + 0 不减面</b> 展 UV 会明显更慢，二次元测试建议先试 <b>150000 面</b>～</div>
       </div>
     </section>
 
@@ -5181,9 +5187,10 @@ const M3D_SLOTS = [
   { key: "right", label: "右侧" }
 ];
 const M3D_PRESETS = {
-  fast: { label: "快速草稿", steps: 15, octree: 192, res: 3072 },
-  std: { label: "标准清晰", steps: 25, octree: 256, res: 3072 },
-  hq: { label: "精细建模", steps: 30, octree: 320, res: 4096 }
+  fast: { label: "快速草稿", steps: 15, octree: 192, res: 3072, cfg: 7.5 },
+  std: { label: "标准清晰", steps: 25, octree: 256, res: 3072, cfg: 7.5 },
+  hq: { label: "精细建模", steps: 30, octree: 320, res: 4096, cfg: 7.5 },
+  ultra: { label: "超精测试", steps: 40, octree: 512, res: 4096, cfg: 5.5 }
 };
 const show3dMsg = (txt, kind = "err") => { const el = $("m3dMsg"); if (!el) return; el.className = txt ? "msg " + kind : "msg"; el.textContent = txt; };
 function stop3dDlPoll() { if (state.m3dDlTimer) { clearInterval(state.m3dDlTimer); state.m3dDlTimer = null; } }
@@ -5375,13 +5382,26 @@ $("m3dSheetInput").onchange = async e => {
 $("m3dSwapLB").onclick = () => { const t = state.m3dViews.left; state.m3dViews.left = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
 $("m3dSwapFB").onclick = () => { const t = state.m3dViews.front; state.m3dViews.front = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
 $("m3dClearAll").onclick = () => { state.m3dViews = { front: null, left: null, back: null, right: null }; renderM3dGrid(); show3dMsg(""); };
+function syncM3dBadge(labelOverride) {
+  const st = Number($("m3dSteps").value) || 25;
+  const oc = Number($("m3dOctree").value) || 256;
+  const cf = Number($("m3dCfg").value) || 7.5;
+  $("m3dPresetBdg").textContent = (labelOverride || "自定义") + " · " + st + "步 · " + oc + " · CFG " + cf;
+}
 $("m3dPresetPills").onclick = e => {
   const b = e.target.closest(".pill"); if (!b || !b.dataset.q || !M3D_PRESETS[b.dataset.q]) return;
   state.m3dQuality = b.dataset.q;
   document.querySelectorAll("#m3dPresetPills .pill").forEach(x => x.classList.toggle("active", x === b));
   const p = M3D_PRESETS[state.m3dQuality];
-  $("m3dPresetBdg").textContent = p.label + " · " + p.steps + "步 · " + p.octree;
+  $("m3dSteps").value = String(p.steps);
+  $("m3dOctree").value = String(p.octree);
+  $("m3dCfg").value = String(p.cfg);
+  syncM3dBadge(p.label);
 };
+["m3dSteps", "m3dOctree", "m3dCfg"].forEach(id => {
+  const el = $(id);
+  if (el) el.onchange = () => syncM3dBadge("自定义");
+});
 $("m3dGenBtn").onclick = async () => {
   show3dMsg("");
   if (!state.m3dViews.front) { show3dMsg("请至少上传「正面」参考图（或点上面一键切三视图长图）。", "err"); return; }
@@ -5393,9 +5413,12 @@ $("m3dGenBtn").onclick = async () => {
   try {
     const views = {};
     for (const k of ["front", "left", "back", "right"]) { if (state.m3dViews[k]) views[k] = state.m3dViews[k]; }
+    const effSteps = Number($("m3dSteps").value) || p.steps;
+    const effOctree = Number($("m3dOctree").value) || p.octree;
+    const effRes = effOctree >= 320 ? 4096 : p.res;
     const payload = {
-      views, steps: p.steps, octree_resolution: p.octree, resolution: p.res,
-      cfg: Number($("m3dCfg").value) || 7.5,
+      views, steps: effSteps, octree_resolution: effOctree, resolution: effRes,
+      cfg: Number($("m3dCfg").value) || p.cfg || 7.5,
       seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
       paint_enabled: paintOn,
       texture_size: Number($("m3dTexSize").value) || 2048,
@@ -6431,7 +6454,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v6.1.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.2 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
