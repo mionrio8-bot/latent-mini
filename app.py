@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.1.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -357,21 +357,42 @@ def check_hy3d_paint_available(comfy_url: str | None = None) -> bool:
         return False
 
 
+def _extract_combo_options(raw: Any) -> list[Any]:
+    """Support both ComfyUI V1 ([[opts...], meta]) and V3 (['COMBO', {'options': [opts...]}]) schemas."""
+    if not isinstance(raw, list) or not raw:
+        return []
+    first = raw[0]
+    if isinstance(first, list):
+        return first
+    if isinstance(first, str) and first.upper() == "COMBO" and len(raw) >= 2 and isinstance(raw[1], dict):
+        opts = raw[1].get("options")
+        if isinstance(opts, list):
+            return opts
+    return []
+
+
 def _coerce_paint_combo(field_name: str, value: int, comfy_url: str | None = None) -> int | str:
     """Match integer vs string combo schema declared by Hunyuan3DPaintLoaderROCm."""
     base = (comfy_url or COMFY_URL).rstrip("/")
     try:
         info = _http_get_json(f"{base}/object_info/Hunyuan3DPaintLoaderROCm", 2.0)
         node = info.get("Hunyuan3DPaintLoaderROCm") if isinstance(info, dict) else None
-        raw = node.get("input", {}).get("required", {}).get(field_name, []) if isinstance(node, dict) else []
-        opts = raw[0] if (raw and isinstance(raw[0], list)) else []
-        if str(value) in opts and value not in opts:
-            return str(value)
-        if value in opts:
-            return value
+        inp = node.get("input", {}) if isinstance(node, dict) else {}
+        raw = None
+        for bucket in ("required", "optional"):
+            sec = inp.get(bucket)
+            if isinstance(sec, dict) and field_name in sec:
+                raw = sec[field_name]
+                break
+        opts = _extract_combo_options(raw)
+        if opts:
+            if any(type(o) is int and o == value for o in opts):
+                return value
+            if str(value) in opts:
+                return str(value)
     except Exception:
         pass
-    return value
+    return str(value)
 
 
 def get_comfy_loaded_loras(comfy_url: str | None = None) -> set[str] | None:
@@ -1570,7 +1591,9 @@ def build_workflow(
 def _friendly_error(raw: str) -> str:
     low = raw.lower()
     if "not in list" in low or "value_not_in_list" in low:
-        return f"ComfyUI 尚未识别该模型或 LoRA（请重启 ComfyUI 后刷新重试）。详情：{raw}"
+        if any(k in low for k in ("ckpt_name", "lora_name", "unet_name", "vae_name", "clip_name")):
+            return f"ComfyUI 尚未识别该模型或 LoRA（请重启 ComfyUI 后刷新重试）。详情：{raw}"
+        return f"ComfyUI 节点参数值与当前插件版本不匹配：{raw}"
     if "out of memory" in low or "oom" in low or "hip error" in low:
         return f"显存不足或 ROCm 计算异常，可尝试降低分辨率。详情：{raw}"
     if "connection refused" in low or "failed to establish" in low:
@@ -3360,7 +3383,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.1</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.1.1</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -6408,7 +6431,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v6.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.1.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
