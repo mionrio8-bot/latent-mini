@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Latent Mini v5.9 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
+# Latent Mini v6.0 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
 # 分工：
 #   - 持久盘 /workspace (25 GB)：app.py、start.sh、my_loras/、train_datasets/
-#   - 系统盘 /opt/ComfyUI/models (上限 190 GB)：Anima + ZUKI v6.0 + MOSS (+ Edit LoRA) + Z-Image Turbo + Krea 2 Turbo (可选 RAW)
+#   - 系统盘 /opt/ComfyUI/models (上限 190 GB)：Anima + ZUKI v6.0 + MOSS (+ Edit LoRA) + Z-Image Turbo + Krea 2 Turbo (可选 RAW) + Hunyuan3D-2mv
 # 用法：
 #   MINI_PASS="你的密码" bash /workspace/start.sh
 # 可选环境变量：
@@ -11,12 +11,13 @@
 #   WITH_ZIMAGE=0        跳过下载 Z-Image Turbo (~20.7 GB)
 #   WITH_KREA2=0         跳过下载 Krea 2 Turbo (~35.2 GB，复用 Anima VAE)
 #   WITH_KREA2_RAW=1     额外下载 Krea 2 RAW 精修原版 (~26.3 GB，复用 Qwen3-VL-4B 与 Anima VAE)
+#   WITH_HY3D_MV=0       跳过下载 Hunyuan3D-2mv 多视图转 3D 白模模型 (~4.93 GB)
 #   FORCE_UPDATE_APP=1   强制重新拉取最新 app.py
 #   COMFY_DIR=/path      自定义 ComfyUI 目录（默认自动探测 /opt/ComfyUI 或 /workspace/ComfyUI）
 
 set -euo pipefail
 
-APP_SHA="${APP_SHA:-514d48474e3ac1892452d800e21ef883e782a309}"
+APP_SHA="${APP_SHA:-760610793df2ba7f75f5512bd1f6dc6effdd47c3}"
 APP_URL="https://gh-proxy.org/https://raw.githubusercontent.com/mionrio8-bot/latent-mini/${APP_SHA}/app.py"
 APP_PATH="/workspace/app.py"
 APP_LOG="/workspace/app.log"
@@ -26,6 +27,7 @@ WITH_MOSS_EDIT="${WITH_MOSS_EDIT:-1}"
 WITH_ZIMAGE="${WITH_ZIMAGE:-1}"
 WITH_KREA2="${WITH_KREA2:-1}"
 WITH_KREA2_RAW="${WITH_KREA2_RAW:-0}"
+WITH_HY3D_MV="${WITH_HY3D_MV:-1}"
 FORCE_UPDATE_APP="${FORCE_UPDATE_APP:-0}"
 HF_MIRROR="${HF_MIRROR:-https://hf-mirror.com}"
 
@@ -65,13 +67,14 @@ mkdir -p \
   "$MY_LORAS_DIR" \
   /workspace/train_datasets
 
-echo "=== Latent Mini v5.9 一键启动 ==="
+echo "=== Latent Mini v6.0 一键启动 ==="
 echo "COMFY_DIR      : ${COMFY_DIR}"
 echo "WITH_MOSS      : ${WITH_MOSS}"
 echo "WITH_MOSS_EDIT : ${WITH_MOSS_EDIT}"
 echo "WITH_ZIMAGE    : ${WITH_ZIMAGE}"
 echo "WITH_KREA2     : ${WITH_KREA2}"
 echo "WITH_KREA2_RAW : ${WITH_KREA2_RAW}"
+echo "WITH_HY3D_MV   : ${WITH_HY3D_MV}"
 echo "持久盘空间:"
 df -h /workspace | tail -n 1 || true
 
@@ -205,6 +208,15 @@ if [[ "$WITH_KREA2_RAW" == "1" ]]; then
      200000000 "Qwen Image VAE (Krea 2)"
 fi
 
+if [[ "$WITH_HY3D_MV" == "1" ]]; then
+  echo "--- [可选] Hunyuan3D-2mv 多视图转 3D 白模 (~4.93 GB) ---"
+  dl "$M/checkpoints/hunyuan3d-dit-v2-mv_fp16.safetensors" \
+     "${HF_MIRROR}/Comfy-Org/Hunyuan-3D-2.0/resolve/main/split_files/hunyuan3d-dit-v2-mv_fp16.safetensors" \
+     4500000000 "Hunyuan3D-2mv FP16 (三视图转 .glb 白模)"
+else
+  echo "--- [可选] 已跳过 Hunyuan3D-2mv (WITH_HY3D_MV=0) ---"
+fi
+
 # 6. 自动把持久盘 /workspace/my_loras/ 里的自存 LoRA 软链进 ComfyUI
 shopt -s nullglob
 linked=0
@@ -233,8 +245,8 @@ if ! curl -sf --max-time 2 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; t
   fi
 fi
 
-# 8. 重启 Latent Mini v5.9
-echo ">>> 启动 Latent Mini v5.9 (127.0.0.1:7860) ..."
+# 8. 重启 Latent Mini v6.0
+echo ">>> 启动 Latent Mini v6.0 (127.0.0.1:7860) ..."
 pkill -f "/workspace/app.py" 2>/dev/null || true
 sleep 1
 nohup python3 "$APP_PATH" > "$APP_LOG" 2>&1 < /dev/null &
