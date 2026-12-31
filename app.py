@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5.5 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v5.6 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -36,6 +36,7 @@ COMFY_DIR = os.environ.get("COMFY_DIR", "/workspace/ComfyUI")
 GEN_TIMEOUT = float(os.environ.get("GEN_TIMEOUT", "420"))
 MINI_PASS = os.environ.get("MINI_PASS", "")
 TRAIN_DIR = os.environ.get("TRAIN_DIR", "/workspace/train_datasets")
+MY_LORAS_DIR = os.environ.get("MY_LORAS_DIR", "/workspace/my_loras")
 KM_REPO = os.environ.get("KM_REPO", "/workspace/KohakuMossTrainer")
 KM_PYTHON = os.environ.get("KM_PYTHON", "/workspace/km-venv/bin/python")
 KM_KOGINE = os.environ.get("KM_KOGINE", "/workspace/km-venv/bin/kogine")
@@ -43,6 +44,7 @@ KM_KOGINE = os.environ.get("KM_KOGINE", "/workspace/km-venv/bin/kogine")
 MAX_BODY_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_JSON_BYTES = 64 * 1024 * 1024
 MAX_LORA_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB single LoRA cap
+MAX_UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MB chunk cap (UI sends 8 MB)
 MAX_ZIP_BYTES = 250 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
 MAX_DATASET_IMAGES = 300
@@ -646,13 +648,42 @@ def _list_tasks() -> list[dict[str, Any]]:
     return items
 
 
+def _resolve_lora_file(loras_dir: str, rel_name: str) -> tuple[str | None, str | None]:
+    """Resolve a LoRA under loras_dir, also permitting symlinks pointing into MY_LORAS_DIR.
+    Returns (entry_path, real_target_path) or (None, None)."""
+    safe_target = _resolve_safe_file(loras_dir, rel_name, LORA_EXTS)
+    if safe_target:
+        return safe_target, safe_target
+    if not rel_name or "\x00" in rel_name or "\\" in rel_name:
+        return None, None
+    decoded = urllib.parse.unquote(rel_name)
+    if not decoded or "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
+        return None, None
+    parts = decoded.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None, None
+    entry = os.path.join(os.path.realpath(loras_dir), *parts)
+    if not os.path.islink(entry):
+        return None, None
+    real_target = os.path.realpath(entry)
+    real_my = os.path.realpath(MY_LORAS_DIR)
+    try:
+        if os.path.commonpath([real_my, real_target]) != real_my:
+            return None, None
+    except ValueError:
+        return None, None
+    if not os.path.isfile(real_target) or os.path.splitext(real_target)[1].lower() not in LORA_EXTS:
+        return None, None
+    return entry, real_target
+
+
 def _list_loras_payload(comfy_dir: str | None = None, comfy_url: str | None = None, check_remote: bool = True) -> dict[str, Any]:
     cdir = comfy_dir or COMFY_DIR
     loras_dir = os.path.join(cdir, "models", "loras")
     loaded_set = get_comfy_loaded_loras(comfy_url) if check_remote else None
     items: list[dict[str, Any]] = []
     for rel in _scan_safetensors("loras", cdir):
-        full = _resolve_safe_file(loras_dir, rel, LORA_EXTS)
+        _, full = _resolve_lora_file(loras_dir, rel)
         if not full:
             continue
         st = os.stat(full)
@@ -664,6 +695,81 @@ def _list_loras_payload(comfy_dir: str | None = None, comfy_url: str | None = No
         "tasks": _list_tasks(),
         "disk_free_gb": _disk_free_gb(loras_dir),
     }
+
+
+_UPLOAD_LOCK = threading.Lock()
+_UPLOAD_SESSIONS: dict[str, dict[str, Any]] = {}
+_UPLOAD_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
+_UPLOAD_TTL_SEC = 1800
+
+
+def _validate_safetensors_file(path: str) -> bool:
+    try:
+        file_size = os.path.getsize(path)
+        if file_size < 10:
+            return False
+        with open(path, "rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                return False
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len <= 0 or header_len > MAX_SAFETENSORS_HEADER_BYTES or (8 + header_len) > file_size:
+                return False
+            raw_header = f.read(header_len)
+            if len(raw_header) != header_len:
+                return False
+        header = json.loads(raw_header.decode("utf-8"))
+        return isinstance(header, dict)
+    except Exception:
+        return False
+
+
+def _prune_upload_sessions_locked() -> None:
+    now = time.monotonic()
+    expired = [uid for uid, s in _UPLOAD_SESSIONS.items() if (now - float(s.get("updated_at", 0))) > _UPLOAD_TTL_SEC]
+    for uid in expired:
+        sess = _UPLOAD_SESSIONS.pop(uid, None)
+        if sess and sess.get("part_path"):
+            try:
+                if os.path.exists(sess["part_path"]):
+                    os.remove(sess["part_path"])
+            except OSError:
+                pass
+
+
+def _pick_lora_upload_target(filename: str, total_size: int, persist: bool, comfy_dir: str | None = None) -> tuple[str, str, bool, str | None]:
+    cdir = comfy_dir or COMFY_DIR
+    loras_dir = os.path.join(cdir, "models", "loras")
+    os.makedirs(loras_dir, exist_ok=True)
+    warn: str | None = None
+    if persist:
+        try:
+            os.makedirs(MY_LORAS_DIR, exist_ok=True)
+            free_bytes = shutil.disk_usage(MY_LORAS_DIR).free
+            # Keep at least 256 MB buffer on persistent /workspace
+            if free_bytes >= total_size + 256 * 1024 * 1024:
+                return MY_LORAS_DIR, loras_dir, True, None
+            warn = f"持久盘剩余空间不足（{free_bytes / (1024**3):.1f} GB），已改存到临时目录 models/loras/"
+        except OSError:
+            warn = "无法写入持久盘 /workspace/my_loras，已改存到临时目录 models/loras/"
+    return loras_dir, loras_dir, False, warn
+
+
+def _finalize_lora_upload(part_path: str, dest_dir: str, loras_dir: str, safe_name: str, persisted: bool) -> int:
+    if not _validate_safetensors_file(part_path):
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        raise ValueError("文件内容不是有效的 .safetensors 模型（可能下载不完整或选错了文件）")
+    final_path = os.path.join(dest_dir, safe_name)
+    os.replace(part_path, final_path)
+    if persisted and os.path.realpath(dest_dir) != os.path.realpath(loras_dir):
+        link_path = os.path.join(loras_dir, safe_name)
+        if os.path.islink(link_path) or os.path.exists(link_path):
+            os.remove(link_path)
+        os.symlink(final_path, link_path)
+    return os.path.getsize(final_path)
 
 
 def _download_url_worker(tid: str, url: str, filename: str, loras_dir: str, token: str | None = None) -> None:
@@ -1847,10 +1953,10 @@ def generate_km_configs(
         'TEXT_ENCODE = {"memory": "offload", "dtype": "bf16"}',
     ]
 
-    data_py = "# Auto-generated by Latent Mini v5.5 (data caching config)\n" + "\n".join(shared_lines) + "\n"
+    data_py = "# Auto-generated by Latent Mini v5.6 (data caching config)\n" + "\n".join(shared_lines) + "\n"
 
     train_lines = [
-        "# Auto-generated by Latent Mini v5.5 (MOSS-Image-SFT LoRA config)",
+        "# Auto-generated by Latent Mini v5.6 (MOSS-Image-SFT LoRA config)",
         f"WEIGHTS = {weights_dir!r}",
         'VARIANT = "sft"',
         f"TRANSFORMER = {transformer!r}",
@@ -2577,7 +2683,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.5 · 登录</title>
+<title>Latent Mini v5.6 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2596,7 +2702,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v5.5</span></div>
+  <div class="brand">Latent Mini <span class="ver">v5.6</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -2624,7 +2730,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.5</title>
+<title>Latent Mini v5.6</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2748,7 +2854,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5.5</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5.6</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -2890,6 +2996,21 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
     <section class="card hidden" id="loraTasksCard">
       <div class="lbl">下载进度 <span class="sub" id="taskCount">0</span></div>
       <div id="loraTasksList"></div>
+    </section>
+    <section class="card" id="loraUploadCard">
+      <div class="lbl">📱 从手机上传 LoRA <span class="sub">≤ 4GB · 自动分片</span></div>
+      <div style="font-size:12px;color:var(--mut);margin-bottom:8px">在手机浏览器下好 .safetensors 后点这里直接传，云端连不上外站也能轻松装 LoRA。</div>
+      <div class="ref-row" style="margin-top:0">
+        <label class="file-btn" style="flex:1;justify-content:center">📁 选择 .safetensors 文件<input type="file" id="loraFileInput" accept=".safetensors"></label>
+      </div>
+      <div id="loraUpPicked" style="font-size:12px;color:#cfd7ec;margin-top:7px;word-break:break-all" class="hidden"></div>
+      <div class="field" style="margin-top:8px"><label>保存文件名（可选，建议英文如 moss_blender3d.safetensors）</label><input type="text" id="loraUpName" placeholder="留空自动使用原文件名"></div>
+      <label class="chk-row"><input type="checkbox" id="loraUpPersist" checked>同时存入持久盘（重开实例不丢，空间不足自动改存临时目录）</label>
+      <button class="btn-sm pri" id="loraUpBtn" type="button" style="width:100%;margin-top:10px;min-height:44px">开始上传到工作台</button>
+      <div id="loraUpProgWrap" class="hidden" style="margin-top:9px">
+        <div class="lbl" style="margin-bottom:2px;font-size:12px"><span id="loraUpProgTxt">准备上传...</span><span id="loraUpProgPct">0%</span></div>
+        <div class="prog"><div class="prog-bar" id="loraUpProgBar"></div></div>
+      </div>
     </section>
     <section class="card">
       <div class="lbl">直链下载 LoRA <span class="sub">HTTP / HTTPS（≤ 4GB）</span></div>
@@ -3991,6 +4112,102 @@ $("modalClose").onclick = () => $("modal").classList.remove("open");
 $("modal").onclick = e => { if (e.target === $("modal")) $("modal").classList.remove("open"); };
 $("modalReuse").onclick = () => { if (state.modalFile) setRefOutput(state.modalFile.filename, state.modalFile.url); $("modal").classList.remove("open"); };
 $("loraRefreshBtn").onclick = () => loadLoras(false);
+function makeUploadId() {
+  if (window.crypto && window.crypto.getRandomValues) {
+    const arr = new Uint8Array(8);
+    window.crypto.getRandomValues(arr);
+    return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
+  }
+  let s = "";
+  for (let i = 0; i < 16; i++) s += Math.floor(Math.random() * 16).toString(16);
+  return s;
+}
+function sendUploadChunk(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = e => { if (e.lengthComputable && onProgress) onProgress(e.loaded); };
+    xhr.onerror = () => reject(new Error("网络中断"));
+    xhr.ontimeout = () => reject(new Error("上传超时"));
+    xhr.timeout = 120000;
+    xhr.onload = () => {
+      if (xhr.status === 401 && state.authEnabled) { location.replace("/"); reject(new Error("请先登录")); return; }
+      let d = null;
+      try { d = JSON.parse(xhr.responseText || "{}"); } catch (err) {}
+      if (xhr.status >= 200 && xhr.status < 300 && d && d.ok) resolve(d);
+      else reject(new Error((d && d.error) ? d.error : ("HTTP " + xhr.status + " 上传失败")));
+    };
+    xhr.send(blob);
+  });
+}
+$("loraFileInput").onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  const box = $("loraUpPicked");
+  if (!f) { box.classList.add("hidden"); box.textContent = ""; return; }
+  box.textContent = "已选：" + f.name + "（" + fmtSize(f.size) + "）";
+  box.classList.remove("hidden");
+  showLoraMsg("");
+};
+$("loraUpBtn").onclick = async () => {
+  const inp = $("loraFileInput"), f = inp.files && inp.files[0];
+  if (!f) { showLoraMsg("请先点上方「选择 .safetensors 文件」", "err"); return; }
+  const customName = $("loraUpName").value.trim();
+  const rawName = customName || f.name;
+  if (!rawName.toLowerCase().endsWith(".safetensors") && !customName) {
+    showLoraMsg("仅支持 .safetensors 格式的 LoRA 文件", "err"); return;
+  }
+  const persist = $("loraUpPersist").checked ? "1" : "0";
+  const CHUNK = 8 * 1024 * 1024;
+  const uid = makeUploadId();
+  const btn = $("loraUpBtn"), wrap = $("loraUpProgWrap"), bar = $("loraUpProgBar"), txt = $("loraUpProgTxt"), pctEl = $("loraUpProgPct");
+  btn.disabled = true; btn.textContent = "上传中...";
+  wrap.classList.remove("hidden"); bar.style.width = "0%"; pctEl.textContent = "0%";
+  txt.textContent = "准备上传 " + fmtSize(f.size) + "...";
+  showLoraMsg("");
+  try {
+    let offset = 0, lastRes = null;
+    const total = f.size;
+    const t0 = Date.now();
+    while (offset < total) {
+      const end = Math.min(total, offset + CHUNK);
+      const slice = f.slice(offset, end);
+      const qs = new URLSearchParams({ filename: rawName, offset: String(offset), total: String(total), upload_id: uid, persist });
+      const url = "/loras/upload?" + qs.toString();
+      let tries = 0;
+      while (true) {
+        try {
+          lastRes = await sendUploadChunk(url, slice, loaded => {
+            const done = Math.min(total, offset + loaded);
+            const pct = total > 0 ? Math.min(99, Math.round(done * 100 / total)) : 0;
+            const sec = Math.max(0.2, (Date.now() - t0) / 1000);
+            bar.style.width = pct + "%"; pctEl.textContent = pct + "%";
+            txt.textContent = fmtSize(done) + " / " + fmtSize(total) + " · " + fmtSize(done / sec) + "/s";
+          });
+          break;
+        } catch (err) {
+          tries += 1;
+          if (tries >= 3 || String(err.message || "").includes("登录") || String(err.message || "").includes("格式") || String(err.message || "").includes("无效")) throw err;
+          await new Promise(r => setTimeout(r, 1200));
+        }
+      }
+      offset = end;
+    }
+    bar.style.width = "100%"; pctEl.textContent = "100%";
+    const savedWhere = (lastRes && lastRes.persisted) ? "已存入持久盘并关联 ComfyUI" : "已存入 models/loras/";
+    const warnTxt = (lastRes && lastRes.warning) ? ("（" + lastRes.warning + "）") : "";
+    txt.textContent = "上传完成：" + ((lastRes && lastRes.filename) || rawName);
+    showLoraMsg("✅ 上传成功：" + ((lastRes && lastRes.filename) || rawName) + "，" + savedWhere + warnTxt + "！", (lastRes && lastRes.warning) ? "warn" : "ok");
+    inp.value = ""; $("loraUpName").value = ""; $("loraUpPicked").classList.add("hidden");
+    await loadLoras(true);
+    await loadModels();
+  } catch (e) {
+    txt.textContent = "上传失败";
+    showLoraMsg("上传失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false; btn.textContent = "开始上传到工作台";
+  }
+};
 $("dlUrlBtn").onclick = () => {
   const url = $("dlUrl").value.trim();
   if (!url) { showLoraMsg("请输入下载链接", "err"); return; }
@@ -4530,6 +4747,152 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {"ok": False, "error": f"启动失败：{exc}"})
 
+    def _handle_lora_upload(self, parsed_req: urllib.parse.SplitResult) -> None:
+        qs = urllib.parse.parse_qs(parsed_req.query)
+        raw_name = (qs.get("filename", [""])[0] or "").strip()
+        persist = (qs.get("persist", ["1"])[0] or "1") not in ("0", "false", "no")
+        upload_id = (qs.get("upload_id", [""])[0] or "").strip().lower()
+        offset_raw = qs.get("offset", [""])[0]
+        total_raw = qs.get("total", [""])[0]
+
+        try:
+            safe_name = _sanitize_lora_name(raw_name)
+            cl_str = self.headers.get("Content-Length")
+            if cl_str is None:
+                raise ValueError("缺少 Content-Length")
+            content_len = int(cl_str)
+            if content_len < 0:
+                raise ValueError("无效的 Content-Length")
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        # Single-shot raw upload mode (no chunk params)
+        if not upload_id and not total_raw:
+            if content_len <= 0 or content_len > MAX_LORA_BYTES:
+                self._send_json(400, {"ok": False, "error": "文件大小超出限制（1B – 4GB）"})
+                return
+            try:
+                dest_dir, loras_dir, persisted, warn = _pick_lora_upload_target(safe_name, content_len, persist)
+                part_path = os.path.join(dest_dir, f".upload_{secrets.token_hex(8)}.part")
+                remaining = content_len
+                with open(part_path, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+                if remaining != 0:
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
+                    self._send_json(400, {"ok": False, "error": "上传中断，文件未完整接收"})
+                    return
+                size = _finalize_lora_upload(part_path, dest_dir, loras_dir, safe_name, persisted)
+                res: dict[str, Any] = {"ok": True, "done": True, "filename": safe_name, "size": size, "persisted": persisted}
+                if warn:
+                    res["warning"] = warn
+                self._send_json(200, res)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"保存失败：{exc}"})
+            return
+
+        # Chunked upload mode
+        if not _UPLOAD_ID_RE.match(upload_id):
+            self._send_json(400, {"ok": False, "error": "无效的 upload_id"})
+            return
+        try:
+            offset = int(offset_raw)
+            total = int(total_raw)
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "无效的分片参数 offset/total"})
+            return
+        if offset < 0 or total <= 0 or total > MAX_LORA_BYTES or offset >= total:
+            self._send_json(400, {"ok": False, "error": "文件大小或偏移量超出限制（≤ 4GB）"})
+            return
+        if content_len <= 0 or content_len > MAX_UPLOAD_CHUNK_BYTES or (offset + content_len) > total:
+            self._send_json(400, {"ok": False, "error": "单个分片大小非法（≤ 32MB）"})
+            return
+
+        try:
+            with _UPLOAD_LOCK:
+                _prune_upload_sessions_locked()
+                sess = _UPLOAD_SESSIONS.get(upload_id)
+                if sess is None:
+                    if offset != 0:
+                        self._send_json(409, {"ok": False, "error": "上传会话已过期，请重新上传"})
+                        return
+                    dest_dir, loras_dir, persisted, warn = _pick_lora_upload_target(safe_name, total, persist)
+                    part_path = os.path.join(dest_dir, f".upload_{upload_id}.part")
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                    sess = {
+                        "safe_name": safe_name,
+                        "dest_dir": dest_dir,
+                        "loras_dir": loras_dir,
+                        "persisted": persisted,
+                        "warning": warn,
+                        "part_path": part_path,
+                        "total": total,
+                        "updated_at": time.monotonic(),
+                    }
+                    _UPLOAD_SESSIONS[upload_id] = sess
+                else:
+                    if sess["safe_name"] != safe_name or sess["total"] != total:
+                        self._send_json(400, {"ok": False, "error": "分片参数与初始会话不一致"})
+                        return
+                    sess["updated_at"] = time.monotonic()
+
+            part_path = sess["part_path"]
+            cur_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+            # Read full chunk payload first so keep-alive stays clean
+            remaining = content_len
+            chunks: list[bytes] = []
+            while remaining > 0:
+                buf = self.rfile.read(min(1024 * 1024, remaining))
+                if not buf:
+                    break
+                chunks.append(buf)
+                remaining -= len(buf)
+            if remaining != 0:
+                self._send_json(400, {"ok": False, "error": "分片传输中断，请重试"})
+                return
+
+            if cur_size == offset + content_len and (offset + content_len) < total:
+                # Idempotent retry of already-written non-final chunk
+                self._send_json(200, {"ok": True, "done": False, "received": cur_size, "total": total})
+                return
+            if cur_size != offset:
+                self._send_json(409, {"ok": False, "error": f"分片偏移不一致（期望 {cur_size}，收到 {offset}）"})
+                return
+
+            mode = "wb" if offset == 0 else "ab"
+            with open(part_path, mode) as f:
+                for b in chunks:
+                    f.write(b)
+            new_size = offset + content_len
+            if new_size < total:
+                self._send_json(200, {"ok": True, "done": False, "received": new_size, "total": total})
+                return
+
+            final_size = _finalize_lora_upload(part_path, sess["dest_dir"], sess["loras_dir"], sess["safe_name"], sess["persisted"])
+            with _UPLOAD_LOCK:
+                _UPLOAD_SESSIONS.pop(upload_id, None)
+            res = {"ok": True, "done": True, "filename": sess["safe_name"], "size": final_size, "persisted": sess["persisted"]}
+            if sess.get("warning"):
+                res["warning"] = sess["warning"]
+            self._send_json(200, res)
+        except ValueError as exc:
+            with _UPLOAD_LOCK:
+                _UPLOAD_SESSIONS.pop(upload_id, None)
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": f"上传保存失败：{exc}"})
+
     def do_POST(self) -> None:
         parsed_req = urllib.parse.urlsplit(self.path)
         path = parsed_req.path
@@ -4541,6 +4904,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if not self._require_auth():
+            return
+
+        if path == "/loras/upload":
+            self._handle_lora_upload(parsed_req)
             return
 
         if path == "/loras/download":
@@ -4588,12 +4955,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             name = str(req.get("name") or "").strip()
             loras_dir = os.path.join(COMFY_DIR, "models", "loras")
-            target = _resolve_safe_file(loras_dir, name, LORA_EXTS)
-            if not target:
+            entry, target = _resolve_lora_file(loras_dir, name)
+            if not entry or not target:
                 self._send_json(400, {"ok": False, "error": "文件不存在或路径非法"})
                 return
             try:
-                os.remove(target)
+                os.remove(entry)
+                if entry != target and os.path.isfile(target):
+                    os.remove(target)
                 self._send_json(200, {"deleted": name, **_list_loras_payload()})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": f"删除失败：{exc}"})
@@ -4792,7 +5161,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5.5 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5.6 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
