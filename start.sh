@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Latent Mini v5.2 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
+# Latent Mini v5.3 一键复活脚本（适配 AMD Radeon Cloud / PyTorch 2.12 + ComfyUI 0.45）
 # 分工：
 #   - 持久盘 /workspace (25 GB)：app.py、start.sh、my_loras/、train_datasets/
 #   - 系统盘 /opt/ComfyUI/models (上限 190 GB)：Anima + ZUKI v6.0 + MOSS + Z-Image Turbo + Krea 2 Turbo
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-APP_SHA="${APP_SHA:-62e068145134c2439c2af16f361390e87ef9318f}"
+APP_SHA="${APP_SHA:-0ad52bd7dd4fab4daf4ff2d517787b68242289c5}"
 APP_URL="https://gh-proxy.org/https://raw.githubusercontent.com/mionrio8-bot/latent-mini/${APP_SHA}/app.py"
 APP_PATH="/workspace/app.py"
 APP_LOG="/workspace/app.log"
@@ -61,7 +61,7 @@ mkdir -p \
   "$MY_LORAS_DIR" \
   /workspace/train_datasets
 
-echo "=== Latent Mini v5.2 一键启动 ==="
+echo "=== Latent Mini v5.3 一键启动 ==="
 echo "COMFY_DIR   : ${COMFY_DIR}"
 echo "WITH_MOSS   : ${WITH_MOSS}"
 echo "WITH_ZIMAGE : ${WITH_ZIMAGE}"
@@ -209,8 +209,8 @@ if ! curl -sf --max-time 2 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; t
   fi
 fi
 
-# 8. 重启 Latent Mini v5.2
-echo ">>> 启动 Latent Mini v5.2 (127.0.0.1:7860) ..."
+# 8. 重启 Latent Mini v5.3
+echo ">>> 启动 Latent Mini v5.3 (127.0.0.1:7860) ..."
 pkill -f "/workspace/app.py" 2>/dev/null || true
 sleep 1
 nohup python3 "$APP_PATH" > "$APP_LOG" 2>&1 < /dev/null &
