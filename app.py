@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5.7 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v5.8 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -114,6 +114,16 @@ ACCEL_PRESETS: dict[str, dict[str, Any]] = {
 }
 QWEN_ACCEL_PRESETS: dict[str, dict[str, Any]] = {
     "8step": {"label": "8步 Turbo", "steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple"},
+}
+MAX_MOSS_EDIT_REFS = 4
+MOSS_EDIT_LORA_FILENAME = "moss_image_edit_lora_rank_64_bf16.safetensors"
+MOSS_EDIT_LORA_URL = "https://hf-mirror.com/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors"
+MOSS_EDIT_PRESET: dict[str, Any] = {
+    "steps": 30,
+    "cfg": 4.0,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "edit_format": "Moss-Image-Edit",
 }
 
 
@@ -240,6 +250,21 @@ def _match_qwen_accel(loras: list[str]) -> dict[str, dict[str, Any]]:
     }
 
 
+def _match_moss_edit(loras: list[str]) -> dict[str, Any]:
+    f = _pick_prefer_bf16(
+        loras,
+        [MOSS_EDIT_LORA_FILENAME, "moss_image_edit", "moss-image-edit", "moss_edit", "moss-edit"],
+        ("qwen", "anima", "krea"),
+    )
+    return {
+        "ready": bool(f),
+        "file": f,
+        "download_url": MOSS_EDIT_LORA_URL,
+        "filename": MOSS_EDIT_LORA_FILENAME,
+        **MOSS_EDIT_PRESET,
+    }
+
+
 def _http_get_json(url: str, timeout: float = 2.0, headers: dict[str, str] | None = None) -> Any:
     hdrs = {"Accept": "application/json"}
     if headers:
@@ -267,6 +292,14 @@ def check_slg_available(comfy_url: str | None = None) -> bool:
 def check_qwen_edit_available(comfy_url: str | None = None) -> bool:
     try:
         data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/TextEncodeQwenImage21", 2.0)
+        return isinstance(data, dict) and bool(data)
+    except Exception:
+        return False
+
+
+def check_moss_edit_available(comfy_url: str | None = None) -> bool:
+    try:
+        data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/TextEncodeMOSSImageEdit", 2.0)
         return isinstance(data, dict) and bool(data)
     except Exception:
         return False
@@ -320,6 +353,7 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
     k_clip = _pick_first(clips, ["qwen3vl_4b", "qwen3_vl_4b", "krea2"], ("8b", "9b", "06b"))
     k_vae = _pick_first(vaes, ["qwen_image_vae", "krea2", "krea"], ("2.1", "2_1", "flux2", "flux_2", "texture_fix"))
 
+    comfy_ok = check_comfy_ok(comfy_url) if check_remote else False
     return {
         "anima": {"ready": bool(a_unet and a_clip and a_vae), "unet": a_unet, "clip": a_clip, "vae": a_vae, "defaults": dict(MODEL_DEFAULTS["anima"])},
         "moss": {"ready": bool(m_unet and m_clip and m_vae), "unet": m_unet, "clip": m_clip, "vae": m_vae, "defaults": dict(MODEL_DEFAULTS["moss"])},
@@ -342,9 +376,13 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
             "defaults": dict(MODEL_DEFAULTS["sdxl"]),
         },
         "moss_accel": _match_accel(loras),
+        "moss_edit": {
+            **_match_moss_edit(loras),
+            "node_ok": (check_moss_edit_available(comfy_url) if (check_remote and comfy_ok) else None),
+        },
         "qwen_accel": _match_qwen_accel(loras),
         "loras": loras,
-        "comfy_ok": check_comfy_ok(comfy_url) if check_remote else False,
+        "comfy_ok": comfy_ok,
         "auth_enabled": _auth_enabled(),
     }
 
@@ -1041,9 +1079,14 @@ def build_workflow(
     custom_lora_strength: float = 0.8,
     checkpoint: str | None = None,
     krea2_variant: str = "turbo",
+    moss_edit_enabled: bool = False,
+    moss_edit_refs: list[str] | None = None,
+    moss_edit_strength: float = 1.0,
+    moss_edit_follow_size: bool = True,
     models_info: dict[str, Any] | None = None,
     has_slg: bool | None = None,
     has_qwen_edit: bool | None = None,
+    has_moss_edit: bool | None = None,
     comfy_dir: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if model not in MODEL_DEFAULTS:
@@ -1100,6 +1143,8 @@ def build_workflow(
     warnings: list[str] = []
     accel_used: str | None = None
     accel_file: str | None = None
+    use_moss_edit = False
+    clean_edit_refs: list[str] = []
     wf: dict[str, Any] = {}
     seq = 1
 
@@ -1189,8 +1234,28 @@ def build_workflow(
         clip_id = add("CLIPLoader", {"clip_name": m_info["clip"], "type": eff_clip_type})
         vae_id = add("VAELoader", {"vae_name": m_info["vae"]})
 
+        clean_edit_refs = [r for r in (moss_edit_refs or []) if isinstance(r, str) and r.strip()][:MAX_MOSS_EDIT_REFS]
+        use_moss_edit = (model == "moss" and bool(moss_edit_enabled))
+        moss_edit_file: str | None = None
+        if use_moss_edit:
+            if not clean_edit_refs:
+                raise ValueError("参考图改图模式至少需要上传 1 张参考图（图1）。")
+            edit_entry = info.get("moss_edit") or {}
+            if not edit_entry.get("ready") or not edit_entry.get("file"):
+                raise ValueError(f"未找到 MOSS 改图 LoRA（{MOSS_EDIT_LORA_FILENAME}），请先点击「一键下载 (297MB)」。")
+            if not (check_moss_edit_available() if has_moss_edit is None else bool(has_moss_edit)):
+                raise ValueError("当前 ComfyUI 不支持 TextEncodeMOSSImageEdit 节点（需要 ComfyUI >= 0.43.0）。")
+            moss_edit_file = str(edit_entry["file"])
+            eff_denoise = 1.0
+            if accel_enabled:
+                warnings.append("参考图改图模式已自动关闭加速 LoRA（改图建议使用 30步 / CFG 4.0）。")
+            model_id = add(
+                "LoraLoaderModelOnly",
+                {"model": [model_id, 0], "lora_name": moss_edit_file, "strength_model": _clamp_float(moss_edit_strength, 0.0, 1.5, 1.0)},
+            )
+
         use_accel = False
-        if model == "moss" and accel_enabled:
+        if model == "moss" and accel_enabled and not use_moss_edit:
             mode = accel_mode if accel_mode in ACCEL_PRESETS else "8step"
             entry = info.get("moss_accel", {}).get(mode, {})
             if entry.get("ready") and entry.get("file"):
@@ -1221,7 +1286,7 @@ def build_workflow(
         known_loras = set(info.get("loras", []))
         applied_extra = None
         req_extra = (extra_lora or "").strip()
-        if req_extra and req_extra != accel_file:
+        if req_extra and req_extra != accel_file and req_extra != moss_edit_file:
             if req_extra in known_loras:
                 applied_extra = req_extra
                 model_id = add(
@@ -1232,7 +1297,7 @@ def build_workflow(
                 warnings.append(f"未找到叠加 LoRA：{req_extra}，已跳过加载。")
 
         req_custom = (custom_lora or "").strip()
-        if req_custom and req_custom != accel_file and req_custom != applied_extra:
+        if req_custom and req_custom != accel_file and req_custom != applied_extra and req_custom != moss_edit_file:
             if req_custom in known_loras:
                 model_id = add(
                     "LoraLoaderModelOnly",
@@ -1243,10 +1308,12 @@ def build_workflow(
 
         if model == "moss" and not use_accel:
             if check_slg_available() if has_slg is None else bool(has_slg):
-                model_id = add(
-                    "SkipLayerGuidanceDiTSimple",
-                    {"model": [model_id, 0], "double_layers": "", "single_layers": "22", "scale": 3.0, "start_percent": 0.01, "end_percent": 0.15, "rescaling_scale": 0.0},
+                slg_inputs = (
+                    {"model": [model_id, 0], "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 1.0}
+                    if use_moss_edit
+                    else {"model": [model_id, 0], "double_layers": "", "single_layers": "22", "scale": 3.0, "start_percent": 0.01, "end_percent": 0.15, "rescaling_scale": 0.0}
                 )
+                model_id = add("SkipLayerGuidanceDiTSimple", slg_inputs)
 
         if model == "qwen21":
             qwen_edit = check_qwen_edit_available() if has_qwen_edit is None else bool(has_qwen_edit)
@@ -1306,6 +1373,51 @@ def build_workflow(
                 latent_cls = "EmptySD3LatentImage" if model == "zimage" else "EmptyLatentImage"
                 latent_id = add(latent_cls, {"width": w, "height": h, "batch_size": 1})
             pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
+        elif use_moss_edit:
+            ref_inputs: dict[str, Any] = {}
+            first_scaled_ref: list[Any] | None = None
+            for idx, rname in enumerate(clean_edit_refs):
+                load_id = add("LoadImage", {"image": rname})
+                scale_id = add(
+                    "ImageScaleToTotalPixels",
+                    {
+                        "image": [load_id, 0],
+                        "megapixels": 1.0 if idx == 0 else 0.6,
+                        "resolution_steps": 16,
+                        "upscale_method": "lanczos",
+                    },
+                )
+                ref_inputs[f"images.image_{idx}"] = [scale_id, 0]
+                if idx == 0:
+                    first_scaled_ref = [scale_id, 0]
+            pos_id = add(
+                "TextEncodeMOSSImageEdit",
+                {
+                    "clip": [clip_id, 0],
+                    "vae": [vae_id, 0],
+                    "edit_format": "Moss-Image-Edit",
+                    "image_strength": 1.0,
+                    "prompt": prompt,
+                    **ref_inputs,
+                },
+            )
+            neg_id = add(
+                "TextEncodeMOSSImageEdit",
+                {
+                    "clip": [clip_id, 0],
+                    "vae": [vae_id, 0],
+                    "edit_format": "Moss-Image-Edit",
+                    "image_strength": 1.0,
+                    "prompt": negative_prompt,
+                    **ref_inputs,
+                },
+            )
+            if moss_edit_follow_size and first_scaled_ref is not None:
+                gs_id = add("GetImageSize", {"image": first_scaled_ref})
+                latent_id = add("EmptyFlux2LatentImage", {"width": [gs_id, 0], "height": [gs_id, 1], "batch_size": 1})
+            else:
+                latent_id = add("EmptyFlux2LatentImage", {"width": w, "height": h, "batch_size": 1})
+            pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
         else:
             pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
             neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
@@ -1336,7 +1448,8 @@ def build_workflow(
         },
     )
     dec_id = add("VAEDecode", {"samples": [ks_id, 0], "vae": vae_ref})
-    add("SaveImage", {"images": [dec_id, 0], "filename_prefix": f"latent_mini_{model}"})
+    save_prefix = "latent_mini_moss_edit" if use_moss_edit else f"latent_mini_{model}"
+    add("SaveImage", {"images": [dec_id, 0], "filename_prefix": save_prefix})
 
     meta: dict[str, Any] = {
         "model": model,
@@ -1355,6 +1468,10 @@ def build_workflow(
         meta["checkpoint"] = ckpt_name
     if krea2_variant_used:
         meta["krea2_variant"] = krea2_variant_used
+    if use_moss_edit:
+        meta["moss_edit"] = True
+        meta["ref_count"] = len(clean_edit_refs)
+        meta["size_follows_ref"] = bool(moss_edit_follow_size)
     return wf, meta
 
 
@@ -1440,6 +1557,10 @@ def _build_gen_result(img: dict[str, str], meta: dict[str, Any], t0: float) -> d
         res["checkpoint"] = meta["checkpoint"]
     if meta.get("krea2_variant"):
         res["krea2_variant"] = meta["krea2_variant"]
+    if meta.get("moss_edit"):
+        res["moss_edit"] = True
+        res["ref_count"] = int(meta.get("ref_count") or 0)
+        res["size_follows_ref"] = bool(meta.get("size_follows_ref", False))
     if meta["warnings"]:
         res["warning"] = "；".join(meta["warnings"])
     return res
@@ -2847,14 +2968,22 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 .tr-stop-btn:disabled{opacity:.4;cursor:not-allowed}
 .chk-row{display:flex;align-items:center;gap:8px;font-size:13px;color:#cfd7ec;margin-top:8px;cursor:pointer}
 .chk-row input{width:18px;height:18px;accent-color:var(--acc)}
-@media(max-width:420px){.vbtn{font-size:12px}.tr-stats{grid-template-columns:repeat(2,1fr)}}
+.edit-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:9px}
+.edit-slot{position:relative;aspect-ratio:1/1;border-radius:11px;border:1px dashed rgba(124,140,255,.45);background:var(--card2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;cursor:pointer;overflow:hidden;color:var(--mut);font-size:11px;text-align:center;padding:4px}
+.edit-slot.filled{border-style:solid;border-color:rgba(124,140,255,.65);padding:0}
+.edit-slot img{width:100%;height:100%;object-fit:cover;display:block}
+.edit-slot input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.edit-tag{position:absolute;left:4px;top:4px;font-size:10px;font-weight:700;padding:1px 6px;border-radius:99px;background:rgba(11,13,18,.84);color:#e4e8ff;border:1px solid rgba(255,255,255,.16);pointer-events:none;z-index:2}
+.edit-del{position:absolute;right:4px;top:4px;width:22px;height:22px;border-radius:99px;border:1px solid rgba(255,255,255,.22);background:rgba(11,13,18,.86);color:#fecaca;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:3;padding:0}
+.edit-plus{font-size:20px;line-height:1;color:#a5b4fc;font-weight:700}
+@media(max-width:420px){.vbtn{font-size:12px}.tr-stats{grid-template-columns:repeat(2,1fr)}.edit-grid{grid-template-columns:repeat(2,1fr)}}
 
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5.7</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5.8</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -2951,6 +3080,41 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <div id="qwenAccelControls" class="accel-off">
         <div class="lbl" style="margin-top:10px;margin-bottom:0">加速 LoRA 强度 <span class="sub" id="qwenAccelCtrlSub">未启用</span></div>
         <div class="range-row"><input type="range" id="qwenAccelStr" min="0" max="1.5" step="0.05" value="1.0"><span class="range-val" id="qwenAccelStrVal">1.00</span></div>
+      </div>
+    </section>
+    <section class="card hidden" id="mossEditCard">
+      <div class="accel-hd">
+        <div>
+          <div style="font-weight:700;font-size:14px">✨ MOSS 参考图改图</div>
+          <div style="font-size:12px;color:var(--mut)" id="mossEditHint">支持 1～4 张参考图 · 换装 / 改表情 / 换背景</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="mossEditToggle"><span class="slider"></span></label>
+      </div>
+      <div class="badges">
+        <span class="badge" id="mossEditBdgLora"><span class="dot" id="mossEditDotLora"></span><span id="mossEditTxtLora">改图插件 297MB</span></span>
+        <span class="badge" id="mossEditBdgNode"><span class="dot" id="mossEditDotNode"></span><span id="mossEditTxtNode">节点检测中</span></span>
+      </div>
+      <div id="mossEditDlWrap" class="hidden" style="margin-top:9px">
+        <button class="btn-sm pri" id="mossEditDlBtn" type="button" style="width:100%;min-height:42px">⬇️ 一键下载改图插件 (297 MB)</button>
+        <div id="mossEditDlProgWrap" class="hidden" style="margin-top:7px">
+          <div class="prog"><div class="prog-bar" id="mossEditDlBar"></div></div>
+          <div style="font-size:11px;color:var(--mut);margin-top:4px" id="mossEditDlTxt">准备下载...</div>
+        </div>
+      </div>
+      <div id="mossEditControls" class="accel-off" style="margin-top:10px">
+        <div class="lbl" style="margin-bottom:4px">上传参考图（点格子选图）<span class="sub" id="mossEditCount">0 / 4 张</span></div>
+        <div class="edit-grid" id="mossEditGrid"></div>
+        <div class="lbl" style="margin-top:10px;margin-bottom:0">一句话改图模板（点一下填入提示词）</div>
+        <div class="pills" id="mossEditPresets">
+          <button class="pill" type="button" data-ep="Change only the outfit to a red dress. Keep the character, face, hair, pose, background and composition unchanged.">换红裙子</button>
+          <button class="pill" type="button" data-ep="把图1人物的衣服换成图2里的服装，保持图1的脸、发型、姿势和背景不变">图1穿图2衣服</button>
+          <button class="pill" type="button" data-ep="把图1人物的表情改成开心的微笑眨眼，保持衣服、姿势和背景不变">改微笑表情</button>
+          <button class="pill" type="button" data-ep="把图1的背景换成夕阳下的海边，保持人物、脸、衣服和姿势不变">换夕阳背景</button>
+        </div>
+        <label class="chk-row"><input type="checkbox" id="mossEditFollowSize" checked>输出尺寸跟随图1比例（约 100 万像素，推荐）</label>
+        <div class="lbl" style="margin-top:8px;margin-bottom:0">改图插件强度 <span class="sub" id="mossEditStrSub">推荐 1.00</span></div>
+        <div class="range-row"><input type="range" id="mossEditStr" min="0" max="1.5" step="0.05" value="1.0"><span class="range-val" id="mossEditStrVal">1.00</span></div>
+        <div class="tip soft show" style="margin-top:8px">💡 小技巧：在提示词框里<b>只写要改什么</b>（比如“把衣服换成白色衬衫，保持脸和姿势不变”）。系统已自动帮你设为推荐的 <b>30步 / CFG 4.0 / Euler / normal</b>。</div>
       </div>
     </section>
     <section class="card" id="img2imgCard">
@@ -3182,6 +3346,8 @@ const KREA2_PRESETS = {
   turbo: { steps: 8, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "krea2" },
   raw: { steps: 52, cfg: 3.5, sampler: "euler", scheduler: "simple", clip_type: "krea2" }
 };
+const MOSS_EDIT_PRESET = { steps: 30, cfg: 4.0, sampler: "euler", scheduler: "normal", clip_type: "moss_image" };
+const MOSS_EDIT_LABELS = ["图1 主图", "图2 衣服/参考", "图3 参考", "图4 参考"];
 const state = {
   model: "anima", width: 1024, height: 1024, models: null, accelMode: "8step", krea2Variant: "turbo",
   saved: {
@@ -3196,7 +3362,7 @@ const state = {
     turbo: { ...KREA2_PRESETS.turbo, negative: "" },
     raw: { ...KREA2_PRESETS.raw, negative: "" }
   },
-  refB64: null, refOutput: null, lastFile: null, modalFile: null, timer: null,
+  refB64: null, refOutput: null, mossEditRefs: [null, null, null, null], mossEditDlTimer: null, lastFile: null, modalFile: null, timer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
   trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
   trPollTimer: null, trDelJobConfirm: false, trDelJobTimer: null, trLastExported: "",
@@ -3217,7 +3383,8 @@ async function apiFetch(url, opts) {
   if (resp.status === 401 && state.authEnabled) { location.replace("/"); throw new Error("请先登录"); }
   return resp;
 }
-const isMossAccelOn = () => state.model === "moss" && $("accelToggle").checked;
+const isMossEditOn = () => state.model === "moss" && $("mossEditToggle").checked;
+const isMossAccelOn = () => state.model === "moss" && $("accelToggle").checked && !isMossEditOn();
 const isQwenAccelOn = () => state.model === "qwen21" && $("qwenAccelToggle").checked;
 const isAccelOn = () => isMossAccelOn() || isQwenAccelOn();
 const accelSteps = m => m === "4step" ? 4 : 8;
@@ -3269,23 +3436,26 @@ function setKrea2Variant(v) {
   }
 }
 function syncUI() {
-  const steps = safeSteps(false), cfg = safeCfg(false), mossOn = isMossAccelOn(), qwenOn = isQwenAccelOn(), accelOn = mossOn || qwenOn;
+  const steps = safeSteps(false), cfg = safeCfg(false), editOn = isMossEditOn(), mossOn = isMossAccelOn(), qwenOn = isQwenAccelOn(), accelOn = mossOn || qwenOn;
   const isOne = Math.abs(cfg - 1.0) < 0.001;
   $("cfgTip").classList.toggle("show", isOne);
   $("negPrompt").classList.toggle("dimmed", isOne || accelOn);
   $("negSub").textContent = accelOn ? "加速模式 CFG=1 已弱化" : (isOne ? "CFG=1 不生效" : "Negative");
   document.querySelectorAll("#stepPills .pill").forEach(b => b.classList.toggle("active", Number(b.dataset.s) === steps));
   const badge = $("paramBadge");
-  badge.classList.toggle("on", accelOn);
-  const modeTxt = mossOn ? ("加速 " + (state.accelMode === "4step" ? "4步" : "8步")) : (qwenOn ? "加速 8步 Turbo" : (state.model === "krea2" ? (state.krea2Variant === "raw" ? "RAW 精修" : "Turbo 速成") : "标准模式"));
+  badge.classList.toggle("on", accelOn || editOn);
+  const modeTxt = editOn ? "参考图改图" : (mossOn ? ("加速 " + (state.accelMode === "4step" ? "4步" : "8步")) : (qwenOn ? "加速 8步 Turbo" : (state.model === "krea2" ? (state.krea2Variant === "raw" ? "RAW 精修" : "Turbo 速成") : "标准模式")));
   badge.textContent = modeTxt + " · " + steps + "步 · CFG " + cfg;
   $("kreaTurboBtn").classList.toggle("active", state.krea2Variant === "turbo");
   $("kreaRawBtn").classList.toggle("active", state.krea2Variant === "raw");
   $("krea2VarSub").textContent = state.krea2Variant === "raw" ? "当前：RAW 精修" : "当前：Turbo 速成";
   $("krea2VarHint").classList.toggle("show", state.model === "krea2");
   $("accelControls").classList.toggle("accel-off", !mossOn);
-  $("accelHint").textContent = mossOn ? "已启用 · 自动设 CFG=1.0 / Euler" : "（开启上方开关后生效）";
+  $("accelHint").textContent = editOn ? "改图模式下已自动暂停加速 LoRA" : (mossOn ? "已启用 · 自动设 CFG=1.0 / Euler" : "（开启上方开关后生效）");
   $("accelCtrlSub").textContent = mossOn ? "已生效" : "未启用";
+  $("mossEditControls").classList.toggle("accel-off", !editOn);
+  $("mossEditHint").textContent = editOn ? "已开启 · 下面点格子上传 1～4 张参考图" : "支持 1～4 张参考图 · 换装 / 改表情 / 换背景";
+  $("img2imgCard").classList.toggle("hidden", editOn);
   $("qwenAccelControls").classList.toggle("accel-off", !qwenOn);
   $("qwenAccelHint").textContent = qwenOn ? "已启用 · 自动设 CFG=1.0 / Euler" : "（开启上方开关后生效）";
   $("qwenAccelCtrlSub").textContent = qwenOn ? "已生效" : "未启用";
@@ -3295,8 +3465,9 @@ function syncUI() {
   $("denoiseSub").textContent = isQwenRef ? "Qwen 编辑自动 denoise=1.0" : "";
   $("denoise").classList.toggle("dimmed", isQwenRef);
   $("clipType").disabled = (state.model === "sdxl");
-  $("prompt").placeholder = state.model === "sdxl" ? PROMPT_PH_SDXL : (state.model === "zimage" ? PROMPT_PH_ZIMG : (state.model === "krea2" ? PROMPT_PH_KREA2 : PROMPT_PH_DEFAULT));
-  $("negPrompt").placeholder = state.model === "sdxl" ? DEFAULT_NEG_SDXL : NEG_PH_DEFAULT;
+  $("prompt").placeholder = editOn ? "只写要改什么：例如「把图1衣服换成图2里的裙子，保持脸、姿势和背景不变」..." : (state.model === "sdxl" ? PROMPT_PH_SDXL : (state.model === "zimage" ? PROMPT_PH_ZIMG : (state.model === "krea2" ? PROMPT_PH_KREA2 : PROMPT_PH_DEFAULT)));
+  $("negPrompt").placeholder = editOn ? "例如：模糊, 水印, 崩坏, 多余饰品, worst quality, bad anatomy" : (state.model === "sdxl" ? DEFAULT_NEG_SDXL : NEG_PH_DEFAULT);
+  $("genBtn").textContent = editOn ? "✨ 开始参考图改图" : "生成图像";
 }
 function applyParams(p) {
   $("steps").value = Number.isFinite(Number(p.steps)) && Number(p.steps) >= 1 ? Math.round(Number(p.steps)) : DEF[state.model].steps;
@@ -3308,11 +3479,102 @@ function applyParams(p) {
 }
 function applyAccelToggle(on) {
   if (on) {
+    if ($("mossEditToggle").checked) $("mossEditToggle").checked = false;
     state.saved.moss = { steps: safeSteps(false), cfg: safeCfg(false), sampler: $("sampler").value || DEF.moss.sampler, scheduler: $("scheduler").value || DEF.moss.scheduler, clip_type: $("clipType").value || DEF.moss.clip_type, negative: $("negPrompt").value };
     applyParams({ steps: accelSteps(state.accelMode), cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: state.saved.moss.clip_type });
   } else {
     applyParams(state.saved.moss || DEF.moss);
   }
+}
+function applyMossEditToggle(on) {
+  if (on) {
+    if ($("accelToggle").checked) $("accelToggle").checked = false;
+    state.saved.moss = { steps: safeSteps(false), cfg: safeCfg(false), sampler: $("sampler").value || DEF.moss.sampler, scheduler: $("scheduler").value || DEF.moss.scheduler, clip_type: $("clipType").value || DEF.moss.clip_type, negative: $("negPrompt").value };
+    applyParams(MOSS_EDIT_PRESET);
+  } else {
+    applyParams(state.saved.moss || DEF.moss);
+  }
+}
+function compressEditImage(file) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onerror = () => reject(new Error("读取图片失败"));
+    rd.onload = () => {
+      const dataUrl = rd.result;
+      const img = new Image();
+      img.onerror = () => resolve(dataUrl);
+      img.onload = () => {
+        const maxEdge = 1440;
+        const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+        if (!w || !h || (Math.max(w, h) <= maxEdge && file.size <= 1.8 * 1024 * 1024)) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.min(1, maxEdge / Math.max(w, h));
+        const cw = Math.max(16, Math.round(w * scale)), ch = Math.max(16, Math.round(h * scale));
+        const cv = document.createElement("canvas");
+        cv.width = cw; cv.height = ch;
+        const ctx = cv.getContext("2d");
+        ctx.drawImage(img, 0, 0, cw, ch);
+        try { resolve(cv.toDataURL("image/jpeg", 0.92)); }
+        catch (e) { resolve(dataUrl); }
+      };
+      img.src = dataUrl;
+    };
+    rd.readAsDataURL(file);
+  });
+}
+function renderMossEditGrid() {
+  const grid = $("mossEditGrid"); if (!grid) return;
+  grid.innerHTML = "";
+  let cnt = 0;
+  for (let i = 0; i < 4; i++) {
+    const item = state.mossEditRefs[i];
+    if (item) cnt += 1;
+    const slot = document.createElement("div");
+    slot.className = "edit-slot" + (item ? " filled" : "");
+    const tag = document.createElement("span");
+    tag.className = "edit-tag";
+    tag.textContent = MOSS_EDIT_LABELS[i];
+    slot.appendChild(tag);
+    if (item) {
+      const im = document.createElement("img");
+      im.src = item.previewUrl; im.alt = MOSS_EDIT_LABELS[i];
+      slot.appendChild(im);
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "edit-del"; del.textContent = "×";
+      del.onclick = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        state.mossEditRefs[i] = null;
+        renderMossEditGrid();
+      };
+      slot.appendChild(del);
+    } else {
+      const plus = document.createElement("span");
+      plus.className = "edit-plus"; plus.textContent = "+";
+      const hint = document.createElement("span");
+      hint.textContent = i === 0 ? "点此上传" : "可选";
+      hint.style.marginTop = "2px";
+      slot.appendChild(plus);
+      slot.appendChild(hint);
+    }
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = "image/*";
+    inp.onchange = async ev => {
+      const f = ev.target.files && ev.target.files[0]; if (!f) return;
+      try {
+        const b64 = await compressEditImage(f);
+        state.mossEditRefs[i] = { b64, outputFile: null, previewUrl: b64, name: f.name };
+        renderMossEditGrid();
+      } catch (err) {
+        showMsg("图片读取失败：" + err.message, "err");
+      }
+    };
+    slot.appendChild(inp);
+    grid.appendChild(slot);
+  }
+  const cntEl = $("mossEditCount");
+  if (cntEl) cntEl.textContent = cnt + " / 4 张";
 }
 function applyQwenAccelToggle(on) {
   if (on) {
@@ -3346,6 +3608,7 @@ function switchModel(m) {
   $("tabZimg").classList.toggle("active", m === "zimage");
   $("tabKrea2").classList.toggle("active", m === "krea2");
   $("accelCard").classList.toggle("hidden", m !== "moss");
+  $("mossEditCard").classList.toggle("hidden", m !== "moss");
   $("mossLoraCard").classList.toggle("hidden", m !== "moss");
   $("qwenAccelCard").classList.toggle("hidden", m !== "qwen21");
   $("sdxlCkptCard").classList.toggle("hidden", m !== "sdxl");
@@ -3356,7 +3619,9 @@ function switchModel(m) {
     const sel = $("sdxlCkpt");
     if (Array.from(sel.options).some(o => o.value === savedM.checkpoint)) sel.value = savedM.checkpoint;
   }
-  if (m === "moss" && $("accelToggle").checked) {
+  if (m === "moss" && $("mossEditToggle").checked) {
+    applyParams(MOSS_EDIT_PRESET);
+  } else if (m === "moss" && $("accelToggle").checked) {
     applyParams({ steps: accelSteps(state.accelMode), cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: (state.saved.moss && state.saved.moss.clip_type) || DEF.moss.clip_type });
   } else if (m === "qwen21" && $("qwenAccelToggle").checked) {
     const s = (state.saved.qwen21 && state.saved.qwen21.steps) || 8;
@@ -3368,6 +3633,13 @@ function switchModel(m) {
   }
 }
 function setRefOutput(filename, url) {
+  if (isMossEditOn()) {
+    state.mossEditRefs[0] = { b64: null, outputFile: filename, previewUrl: url, name: filename };
+    renderMossEditGrid();
+    syncUI();
+    $("mossEditCard").scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
   state.refB64 = null; state.refOutput = filename; $("refFile").value = ""; $("refPrev").src = url; $("refPrev").style.display = "block";
   $("refClear").classList.remove("hidden"); $("denoiseWrap").classList.remove("hidden"); $("refName").textContent = "已选：" + filename;
   syncUI();
@@ -3431,6 +3703,17 @@ async function loadModels() {
     const q8 = d.qwen_accel && d.qwen_accel["8step"];
     $("qwenDot8").classList.toggle("ok", !!(q8 && q8.ready));
     $("qwenBdg8").classList.toggle("ok", !!(q8 && q8.ready));
+    const me = d.moss_edit || {};
+    const meLoraOk = !!me.ready;
+    $("mossEditDotLora").classList.toggle("ok", meLoraOk);
+    $("mossEditBdgLora").classList.toggle("ok", meLoraOk);
+    $("mossEditTxtLora").textContent = meLoraOk ? "改图插件已就绪" : "改图插件未下载 (297MB)";
+    $("mossEditDlWrap").classList.toggle("hidden", meLoraOk);
+    const meNodeOk = me.node_ok === true;
+    $("mossEditDotNode").classList.toggle("ok", meNodeOk);
+    $("mossEditBdgNode").classList.toggle("ok", meNodeOk);
+    $("mossEditBdgNode").classList.toggle("warn", me.node_ok === false);
+    $("mossEditTxtNode").textContent = meNodeOk ? "改图节点已就绪" : (me.node_ok === false ? "需更新 ComfyUI ≥0.43" : "ComfyUI 离线");
     const kv = (d.krea2 && d.krea2.variants) || {};
     const ktOk = !!kv.turbo, krOk = !!kv.raw;
     $("kreaDotTurbo").classList.toggle("ok", ktOk); $("kreaBdgTurbo").classList.toggle("ok", ktOk);
@@ -4102,6 +4385,59 @@ $("sizePills").onclick = e => {
 };
 $("accelToggle").onchange = e => applyAccelToggle(e.target.checked);
 $("qwenAccelToggle").onchange = e => applyQwenAccelToggle(e.target.checked);
+$("mossEditToggle").onchange = e => applyMossEditToggle(e.target.checked);
+$("mossEditStr").oninput = e => $("mossEditStrVal").textContent = fmt(e.target.value);
+$("mossEditPresets").onclick = e => {
+  const b = e.target.closest(".pill"); if (!b || !b.dataset.ep) return;
+  $("prompt").value = b.dataset.ep;
+  if (!$("mossEditToggle").checked) {
+    $("mossEditToggle").checked = true;
+    applyMossEditToggle(true);
+  }
+};
+$("mossEditDlBtn").onclick = async () => {
+  const btn = $("mossEditDlBtn"), wrap = $("mossEditDlProgWrap"), bar = $("mossEditDlBar"), txt = $("mossEditDlTxt");
+  const info = (state.models && state.models.moss_edit) || {};
+  const url = info.download_url || "https://hf-mirror.com/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors";
+  const filename = info.filename || "moss_image_edit_lora_rank_64_bf16.safetensors";
+  btn.disabled = true; btn.textContent = "正在启动下载..."; wrap.classList.remove("hidden"); bar.style.width = "2%"; txt.textContent = "连接镜像站...";
+  try {
+    const d = await readJsonSafe(await apiFetch("/loras/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, filename }) }));
+    if (!d.ok || !d.task || !d.task.id) {
+      showMsg(d.error || "启动下载失败", "err");
+      btn.disabled = false; btn.textContent = "⬇️ 一键下载改图插件 (297 MB)";
+      return;
+    }
+    const tid = d.task.id;
+    if (state.mossEditDlTimer) clearInterval(state.mossEditDlTimer);
+    state.mossEditDlTimer = setInterval(async () => {
+      try {
+        const ld = await readJsonSafe(await apiFetch("/loras/list"));
+        const task = (ld.tasks || []).find(t => t.id === tid);
+        if (!task) return;
+        const pct = task.total > 0 ? Math.min(100, Math.round((task.downloaded / task.total) * 100)) : 10;
+        bar.style.width = pct + "%";
+        if (task.status === "downloading") {
+          txt.textContent = "下载中 " + pct + "% · " + fmtSize(task.downloaded) + (task.total > 0 ? " / " + fmtSize(task.total) : "") + (task.speed_mbps ? " · " + Number(task.speed_mbps).toFixed(1) + " MB/s" : "");
+        } else if (task.status === "done") {
+          clearInterval(state.mossEditDlTimer); state.mossEditDlTimer = null;
+          bar.style.width = "100%"; txt.textContent = "下载完成！正在刷新状态...";
+          await loadModels();
+          showMsg("改图插件下载完成！现在打开上方开关、上传参考图就能玩啦～（若提示 ComfyUI 未识别，重启 ComfyUI 后刷新）", "ok");
+          btn.disabled = false; btn.textContent = "⬇️ 一键下载改图插件 (297 MB)";
+        } else if (task.status === "error") {
+          clearInterval(state.mossEditDlTimer); state.mossEditDlTimer = null;
+          txt.textContent = "下载失败：" + (task.error || "未知错误");
+          showMsg("改图插件下载失败：" + (task.error || "未知错误"), "err");
+          btn.disabled = false; btn.textContent = "⬇️ 重试下载改图插件 (297 MB)";
+        }
+      } catch (e) {}
+    }, 1000);
+  } catch (e) {
+    showMsg("下载请求失败：" + e.message, "err");
+    btn.disabled = false; btn.textContent = "⬇️ 一键下载改图插件 (297 MB)";
+  }
+};
 function pickAccelMode(m) {
   state.accelMode = m;
   $("mode8Btn").classList.toggle("active", m === "8step");
@@ -4251,9 +4587,16 @@ async function readJsonSafe(resp) {
 }
 
 $("genBtn").onclick = async () => {
-  showMsg(""); const stepsVal = safeSteps(true), cfgVal = safeCfg(true); syncUI();
-  const btn = $("genBtn"), t0 = Date.now(); btn.disabled = true; btn.textContent = "生成中... 0s";
-  state.timer = setInterval(() => { btn.textContent = "生成中... " + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
+  showMsg(""); const editOn = isMossEditOn();
+  const editRefs = editOn ? state.mossEditRefs.filter(Boolean).map(r => r.b64 ? { b64: r.b64 } : { output_file: r.outputFile }) : [];
+  if (editOn && editRefs.length === 0) {
+    showMsg("请先在「✨ MOSS 参考图改图」里至少上传 1 张参考图（图1）。", "err");
+    $("mossEditCard").scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  const stepsVal = safeSteps(true), cfgVal = safeCfg(true); syncUI();
+  const btn = $("genBtn"), t0 = Date.now(); btn.disabled = true; btn.textContent = (editOn ? "改图中... " : "生成中... ") + "0s";
+  state.timer = setInterval(() => { btn.textContent = (editOn ? "改图中... " : "生成中... ") + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
   try {
     const accelStrengthVal = state.model === "qwen21" ? Number($("qwenAccelStr").value) : Number($("accelStr").value);
     const payload = {
@@ -4268,10 +4611,16 @@ $("genBtn").onclick = async () => {
       custom_lora_strength: Number($("mossCustomLoraStrVal").value),
       checkpoint: state.model === "sdxl" ? ($("sdxlCkpt").value || null) : null,
       krea2_variant: state.model === "krea2" ? state.krea2Variant : undefined,
+      moss_edit_enabled: editOn,
+      moss_edit_refs: editOn ? editRefs : undefined,
+      moss_edit_strength: editOn ? Number($("mossEditStr").value) : undefined,
+      moss_edit_follow_size: editOn ? $("mossEditFollowSize").checked : undefined,
       async: true
     };
-    if (state.refB64) payload.ref_image_b64 = state.refB64;
-    else if (state.refOutput) payload.ref_output_file = state.refOutput;
+    if (!editOn) {
+      if (state.refB64) payload.ref_image_b64 = state.refB64;
+      else if (state.refOutput) payload.ref_output_file = state.refOutput;
+    }
     let d = await readJsonSafe(await apiFetch("/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
     if (d.ok && d.status === "running" && d.job_id) {
       let netErrs = 0;
@@ -4291,7 +4640,9 @@ $("genBtn").onclick = async () => {
     }
     if (!d.ok) { showMsg(d.error || "生成失败", "err"); return; }
     state.lastFile = d; $("resImg").src = d.image_url; $("openOrig").href = d.image_url; $("dlBtn").href = d.image_url; $("dlBtn").download = d.filename || "output.png"; $("resCard").classList.remove("hidden");
-    const tags = [d.width + "×" + d.height, d.steps + "步", "CFG " + d.cfg, (d.sampler || payload.sampler) + "/" + (d.scheduler || payload.scheduler)];
+    const sizeTxt = (d.moss_edit && d.size_follows_ref) ? "跟随图1比例" : (d.width + "×" + d.height);
+    const tags = [sizeTxt, d.steps + "步", "CFG " + d.cfg, (d.sampler || payload.sampler) + "/" + (d.scheduler || payload.scheduler)];
+    if (d.moss_edit) tags.push("MOSS 改图 · " + (d.ref_count || 1) + "张参考");
     if (d.accel_used) tags.push("加速 " + d.accel_used);
     if (d.krea2_variant) tags.push("Krea2 " + (d.krea2_variant === "raw" ? "RAW 精修" : "Turbo 速成"));
     if (d.checkpoint) tags.push("底模 " + d.checkpoint.split("/").pop());
@@ -4300,9 +4651,9 @@ $("genBtn").onclick = async () => {
     if (d.warning) showMsg(d.warning, "warn");
     loadGallery();
   } catch (e) { showMsg("请求失败：" + e.message, "err"); }
-  finally { clearInterval(state.timer); btn.disabled = false; btn.textContent = "生成图像"; }
+  finally { clearInterval(state.timer); btn.disabled = false; syncUI(); }
 };
-syncUI(); loadModels(); loadGallery();
+renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
 </script>
 </body>
 </html>
@@ -5136,6 +5487,21 @@ class Handler(BaseHTTPRequestHandler):
             elif req.get("ref_output_file"):
                 ref_name = _copy_ref_output(str(req["ref_output_file"]), COMFY_DIR)
 
+            moss_edit_enabled = bool(req.get("moss_edit_enabled", False))
+            moss_edit_ref_names: list[str] = []
+            raw_edit_refs = req.get("moss_edit_refs")
+            if moss_edit_enabled and isinstance(raw_edit_refs, list):
+                if len(raw_edit_refs) > MAX_MOSS_EDIT_REFS:
+                    raise ValueError(f"参考图改图最多支持 {MAX_MOSS_EDIT_REFS} 张参考图。")
+                in_dir = os.path.join(COMFY_DIR, "input")
+                for item in raw_edit_refs:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("b64"):
+                        moss_edit_ref_names.append(_save_ref_b64(str(item["b64"]), in_dir))
+                    elif item.get("output_file"):
+                        moss_edit_ref_names.append(_copy_ref_output(str(item["output_file"]), COMFY_DIR))
+
             wf, meta = build_workflow(
                 model=str(req.get("model", "anima")),
                 prompt=str(req.get("prompt", "")),
@@ -5159,6 +5525,10 @@ class Handler(BaseHTTPRequestHandler):
                 custom_lora_strength=_clamp_float(req.get("custom_lora_strength"), -5.0, 5.0, 0.8),
                 checkpoint=req.get("checkpoint"),
                 krea2_variant=str(req.get("krea2_variant") or "turbo"),
+                moss_edit_enabled=moss_edit_enabled,
+                moss_edit_refs=moss_edit_ref_names,
+                moss_edit_strength=_clamp_float(req.get("moss_edit_strength"), 0.0, 1.5, 1.0),
+                moss_edit_follow_size=bool(req.get("moss_edit_follow_size", True)),
                 models_info=discover_models(check_remote=False),
             )
             if bool(req.get("async", False)):
@@ -5176,7 +5546,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5.7 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5.8 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
