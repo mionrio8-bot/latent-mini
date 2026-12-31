@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.0 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -347,6 +347,33 @@ def check_hy3d_mv_available(comfy_url: str | None = None) -> bool:
         return False
 
 
+def check_hy3d_paint_available(comfy_url: str | None = None) -> bool:
+    base = (comfy_url or COMFY_URL).rstrip("/")
+    try:
+        d1 = _http_get_json(f"{base}/object_info/Hunyuan3DPaintLoaderROCm", 2.0)
+        d2 = _http_get_json(f"{base}/object_info/Hunyuan3DPaintROCm", 2.0)
+        return isinstance(d1, dict) and bool(d1) and isinstance(d2, dict) and bool(d2)
+    except Exception:
+        return False
+
+
+def _coerce_paint_combo(field_name: str, value: int, comfy_url: str | None = None) -> int | str:
+    """Match integer vs string combo schema declared by Hunyuan3DPaintLoaderROCm."""
+    base = (comfy_url or COMFY_URL).rstrip("/")
+    try:
+        info = _http_get_json(f"{base}/object_info/Hunyuan3DPaintLoaderROCm", 2.0)
+        node = info.get("Hunyuan3DPaintLoaderROCm") if isinstance(info, dict) else None
+        raw = node.get("input", {}).get("required", {}).get(field_name, []) if isinstance(node, dict) else []
+        opts = raw[0] if (raw and isinstance(raw[0], list)) else []
+        if str(value) in opts and value not in opts:
+            return str(value)
+        if value in opts:
+            return value
+    except Exception:
+        pass
+    return value
+
+
 def get_comfy_loaded_loras(comfy_url: str | None = None) -> set[str] | None:
     try:
         data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/LoraLoaderModelOnly", 1.5)
@@ -426,6 +453,7 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
         "hy3d_mv": {
             **_match_hy3d_mv(ckpts),
             "node_ok": (check_hy3d_mv_available(comfy_url) if (check_remote and comfy_ok) else None),
+            "paint_node_ok": (check_hy3d_paint_available(comfy_url) if (check_remote and comfy_ok) else None),
         },
         "qwen_accel": _match_qwen_accel(loras),
         "loras": loras,
@@ -1722,16 +1750,22 @@ def build_3d_workflow(
     seed: int | str | None = None,
     octree_resolution: int = 256,
     resolution: int = 3072,
+    paint_enabled: bool = False,
+    texture_size: int = 2048,
+    target_faces: int = 40000,
     models_info: dict[str, Any] | None = None,
     has_hy3d: bool | None = None,
+    has_paint: bool | None = None,
     comfy_dir: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
     h_info = info.get("hy3d_mv") or {}
     if not h_info.get("ready") or not h_info.get("file"):
-        raise ValueError(f"未找到多视图 3D 模型（{HY3D_MV_FILENAME}），请先在「🧊 3D 建模」页签点击一键下载（~4.93 GB）。")
+        raise ValueError(f"未找到多视图 3D 模型（{HY3D_MV_FILENAME}），请先在「🧊 3D」页签点击一键下载（~4.93 GB）。")
     if not (check_hy3d_mv_available() if has_hy3d is None else bool(has_hy3d)):
         raise ValueError("当前 ComfyUI 缺少原生 Hunyuan3D 多视图节点（Hunyuan3Dv2ConditioningMultiView / SaveGLB），请确认 ComfyUI 版本。")
+    if paint_enabled and not (check_hy3d_paint_available() if has_paint is None else bool(has_paint)):
+        raise ValueError("未检测到上色节点（Hunyuan3DPaintROCm），请先重启 ComfyUI 后刷新重试。")
 
     clean_views = {k: str(v).strip() for k, v in (views or {}).items() if k in ("front", "left", "back", "right") and v and str(v).strip()}
     if not clean_views.get("front"):
@@ -1750,6 +1784,16 @@ def build_3d_workflow(
         eff_res = max(1024, min(4096, int(float(resolution))))
     except (TypeError, ValueError):
         eff_res = 3072
+    try:
+        eff_tex = int(float(texture_size))
+        if eff_tex not in (1024, 2048, 4096):
+            eff_tex = 2048
+    except (TypeError, ValueError):
+        eff_tex = 2048
+    try:
+        eff_faces = max(0, min(500000, int(float(target_faces))))
+    except (TypeError, ValueError):
+        eff_faces = 40000
 
     if seed in (None, "", -1, "-1"):
         eff_seed = random.randint(0, 2**32 - 1)
@@ -1775,11 +1819,14 @@ def build_3d_workflow(
     ms_id = add("ModelSamplingAuraFlow", {"model": [ckpt_id, 0], "sampling": "flow", "shift": 1.0})
 
     cond_inputs: dict[str, Any] = {}
+    front_load_id: str | None = None
     for slot in ("front", "left", "back", "right"):
         fname = clean_views.get(slot)
         if not fname:
             continue
         load_id = add("LoadImage", {"image": fname})
+        if slot == "front":
+            front_load_id = load_id
         enc_id = add("CLIPVisionEncode", {"clip_vision": [ckpt_id, 1], "crop": "none", "image": [load_id, 0]})
         cond_inputs[slot] = [enc_id, 0]
 
@@ -1805,9 +1852,39 @@ def build_3d_workflow(
         {"samples": [ks_id, 0], "vae": [ckpt_id, 2], "num_chunks": 8000, "octree_resolution": eff_octree},
     )
     mesh_id = add("VoxelToMesh", {"voxel": [vae_id, 0], "algorithm": "surface net", "threshold": 0.6})
-    add("SaveGLB", {"mesh": [mesh_id, 0], "filename_prefix": f"{HY3D_OUT_SUBDIR}/hy3d_mv"})
+    out_mesh_ref: list[Any] = [mesh_id, 0]
+    save_prefix = f"{HY3D_OUT_SUBDIR}/hy3d_mv"
+    if paint_enabled and front_load_id is not None:
+        view_res_val = _coerce_paint_combo("view_resolution", 512) if has_paint is None else 512
+        tex_size_val = _coerce_paint_combo("texture_size", eff_tex) if has_paint is None else eff_tex
+        pl_id = add(
+            "Hunyuan3DPaintLoaderROCm",
+            {
+                "views": 6,
+                "view_resolution": view_res_val,
+                "texture_size": tex_size_val,
+                "downsample": False,
+                "target_faces": eff_faces,
+            },
+        )
+        p_id = add(
+            "Hunyuan3DPaintROCm",
+            {
+                "paint": [pl_id, 0],
+                "mesh": [mesh_id, 0],
+                "image": [front_load_id, 0],
+                "attention": "auto",
+                "keep_loaded": False,
+                "seed": eff_seed % (2**32),
+                "staged": False,
+                "tile_size": 0,
+            },
+        )
+        out_mesh_ref = [p_id, 0]
+        save_prefix = f"{HY3D_OUT_SUBDIR}/hy3d_mv_painted"
+    add("SaveGLB", {"mesh": out_mesh_ref, "filename_prefix": save_prefix})
 
-    meta = {
+    meta: dict[str, Any] = {
         "model": "hy3d_mv",
         "checkpoint": ckpt_name,
         "views": list(clean_views.keys()),
@@ -1816,7 +1893,11 @@ def build_3d_workflow(
         "seed": eff_seed,
         "octree_resolution": eff_octree,
         "resolution": eff_res,
+        "painted": bool(paint_enabled),
     }
+    if paint_enabled:
+        meta["texture_size"] = eff_tex
+        meta["target_faces"] = eff_faces
     return wf, meta
 
 
@@ -1835,7 +1916,7 @@ def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float) -> dict[str, s
     if not prompt_id:
         raise RuntimeError(_friendly_error(json.dumps(res, ensure_ascii=False)[:600]))
 
-    deadline = time.monotonic() + max(GEN_TIMEOUT, 480.0)
+    deadline = time.monotonic() + max(GEN_TIMEOUT, 900.0)
     while time.monotonic() < deadline:
         time.sleep(1.0)
         try:
@@ -3279,7 +3360,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.0</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.1</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -3629,6 +3710,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <div class="badges">
         <span class="badge" id="m3dBdgModel"><span class="dot" id="m3dDotModel"></span><span id="m3dTxtModel">检测中...</span></span>
         <span class="badge" id="m3dBdgNode"><span class="dot" id="m3dDotNode"></span><span id="m3dTxtNode">节点检测中</span></span>
+        <span class="badge" id="m3dBdgPaint"><span class="dot" id="m3dDotPaint"></span><span id="m3dTxtPaint">上色节点检测中</span></span>
         <span class="badge" id="m3dDiskBdg">可用 --</span>
       </div>
       <div id="m3dDlWrap" class="hidden" style="margin-top:9px">
@@ -3669,6 +3751,23 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
           <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dSeed" value="-1"></div>
         </div>
       </details>
+    </section>
+
+    <section class="card" id="m3dPaintCard">
+      <div class="accel-hd">
+        <div>
+          <div style="font-weight:700;font-size:14px">🎨 自动上色（PBR 贴图）</div>
+          <div style="font-size:12px;color:var(--mut)" id="m3dPaintHint">开启后直接输出带颜色的 .glb 模型</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="m3dPaintToggle"><span class="slider"></span></label>
+      </div>
+      <div id="m3dPaintControls" class="accel-off" style="margin-top:10px">
+        <div class="grid2">
+          <div class="field" style="margin-top:0"><label>贴图分辨率</label><select id="m3dTexSize"><option value="1024">1024 (轻量)</option><option value="2048" selected>2048 (推荐)</option><option value="4096">4096 (超清)</option></select></div>
+          <div class="field" style="margin-top:0"><label>减面目标面数</label><select id="m3dFaces"><option value="20000">20000 (轻量)</option><option value="40000" selected>40000 (游戏推荐)</option><option value="80000">80000 (精细)</option><option value="0">0 (不减面)</option></select></div>
+        </div>
+        <div class="tip soft show" style="margin-top:8px">💡 首次开启会自动下载 <b>~9 GB</b> 上色模型（看终端进度，可能要几分钟）；之后同款显卡约 <b>25 秒</b>刷好 2048 贴图！<br>⚠️ 如果上面提示「需重启 ComfyUI」，先重启一下 ComfyUI 再刷新网页～</div>
+      </div>
     </section>
 
     <button class="gen-btn" id="m3dGenBtn" type="button">🧊 生成 3D 白模 (.glb)</button>
@@ -5200,6 +5299,11 @@ async function load3dList(silent = false) {
     $("m3dBdgNode").classList.toggle("ok", nOk);
     $("m3dBdgNode").classList.toggle("warn", h.node_ok === false);
     $("m3dTxtNode").textContent = nOk ? "3D 节点就绪" : (h.node_ok === false ? "ComfyUI 缺少 3D 节点" : "ComfyUI 离线");
+    const pOk = h.paint_node_ok === true;
+    $("m3dDotPaint").classList.toggle("ok", pOk);
+    $("m3dBdgPaint").classList.toggle("ok", pOk);
+    $("m3dBdgPaint").classList.toggle("warn", h.paint_node_ok === false);
+    $("m3dTxtPaint").textContent = pOk ? "上色节点就绪" : (h.paint_node_ok === false ? "上色需重启 ComfyUI" : "ComfyUI 离线");
     $("m3dDiskBdg").textContent = "可用 " + (Number.isFinite(Number(d.disk_free_gb)) ? Number(d.disk_free_gb).toFixed(1) + " GB" : "--");
     render3dList(d.files || []);
     update3dTaskUI(d.tasks || []);
@@ -5207,6 +5311,13 @@ async function load3dList(silent = false) {
     if (!silent) show3dMsg("加载 3D 状态失败：" + e.message, "err");
   }
 }
+function syncM3dPaintUI() {
+  const on = $("m3dPaintToggle") && $("m3dPaintToggle").checked;
+  if ($("m3dPaintControls")) $("m3dPaintControls").classList.toggle("accel-off", !on);
+  if ($("m3dPaintHint")) $("m3dPaintHint").textContent = on ? "已开启 · 自动刷上彩色 PBR 贴图（首次自动下 9GB）" : "开启后直接输出带颜色的 .glb 模型";
+  if ($("m3dGenBtn") && !$("m3dGenBtn").disabled) $("m3dGenBtn").textContent = on ? "🎨 生成彩色 3D 模型 (.glb)" : "🧊 生成 3D 白模 (.glb)";
+}
+$("m3dPaintToggle").onchange = syncM3dPaintUI;
 $("m3dRefreshBtn").onclick = () => load3dList(false);
 $("m3dDlBtn").onclick = async () => {
   show3dMsg("");
@@ -5252,9 +5363,10 @@ $("m3dGenBtn").onclick = async () => {
   show3dMsg("");
   if (!state.m3dViews.front) { show3dMsg("请至少上传「正面」参考图（或点上面一键切三视图长图）。", "err"); return; }
   const p = M3D_PRESETS[state.m3dQuality] || M3D_PRESETS.std;
+  const paintOn = !!($("m3dPaintToggle") && $("m3dPaintToggle").checked);
   const btn = $("m3dGenBtn"), t0 = Date.now();
-  btn.disabled = true; btn.textContent = "建模中... 0s";
-  state.m3dTimer = setInterval(() => { btn.textContent = "建模中... " + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
+  btn.disabled = true; btn.textContent = (paintOn ? "建模+上色中... " : "建模中... ") + "0s";
+  state.m3dTimer = setInterval(() => { btn.textContent = (paintOn ? "建模+上色中... " : "建模中... ") + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
   try {
     const views = {};
     for (const k of ["front", "left", "back", "right"]) { if (state.m3dViews[k]) views[k] = state.m3dViews[k]; }
@@ -5262,6 +5374,9 @@ $("m3dGenBtn").onclick = async () => {
       views, steps: p.steps, octree_resolution: p.octree, resolution: p.res,
       cfg: Number($("m3dCfg").value) || 7.5,
       seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
+      paint_enabled: paintOn,
+      texture_size: Number($("m3dTexSize").value) || 2048,
+      target_faces: Number($("m3dFaces").value),
       async: true
     };
     let d = await readJsonSafe(await apiFetch("/3d/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
@@ -5287,18 +5402,20 @@ $("m3dGenBtn").onclick = async () => {
     $("m3dResName").textContent = d.filename || "model.glb";
     $("m3dResDl").href = d.url; $("m3dResDl").download = d.filename || "model.glb";
     const meta = $("m3dResMeta"); meta.innerHTML = "";
-    [(d.views || []).length + " 视角", d.steps + "步", "CFG " + d.cfg, "精度 " + d.octree_resolution, "Seed " + d.seed, d.elapsed + "s"].forEach(t => {
-      const s = document.createElement("span"); s.textContent = t; meta.appendChild(s);
-    });
-    show3dMsg("3D 白模生成成功！点下方按钮下载 .glb 文件～", "ok");
+    const mTags = [(d.views || []).length + " 视角", d.steps + "步", "CFG " + d.cfg, "精度 " + d.octree_resolution];
+    if (d.painted) mTags.push("🎨 PBR 贴图 " + (d.texture_size || 2048));
+    else mTags.push("白模");
+    mTags.push("Seed " + d.seed, d.elapsed + "s");
+    mTags.forEach(t => { const s = document.createElement("span"); s.textContent = t; meta.appendChild(s); });
+    show3dMsg((d.painted ? "彩色 3D 模型生成成功！" : "3D 白模生成成功！") + "点下方按钮下载 .glb 文件～", "ok");
     load3dList(true);
   } catch (e) {
     show3dMsg("请求失败：" + e.message, "err");
   } finally {
-    clearInterval(state.m3dTimer); btn.disabled = false; btn.textContent = "🧊 生成 3D 白模 (.glb)";
+    clearInterval(state.m3dTimer); btn.disabled = false; syncM3dPaintUI();
   }
 };
-renderM3dGrid(); renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
+renderM3dGrid(); syncM3dPaintUI(); renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
 </script>
 </body>
 </html>
@@ -6186,6 +6303,9 @@ class Handler(BaseHTTPRequestHandler):
                     seed=req.get("seed", -1),
                     octree_resolution=req.get("octree_resolution", 256),
                     resolution=req.get("resolution", 3072),
+                    paint_enabled=bool(req.get("paint_enabled", False)),
+                    texture_size=req.get("texture_size", 2048),
+                    target_faces=req.get("target_faces", 40000),
                     models_info=discover_models(check_remote=False),
                 )
                 if bool(req.get("async", True)):
@@ -6288,7 +6408,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v6.0 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
