@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v5.1 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v5.2 — mobile-first dark web UI server for ComfyUI + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -103,6 +103,8 @@ MODEL_DEFAULTS: dict[str, dict[str, Any]] = {
     "moss": {"steps": 25, "cfg": 2.5, "sampler": "er_sde", "scheduler": "simple", "clip_type": "moss_image"},
     "qwen21": {"steps": 25, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "clip_type": "qwen_image"},
     "sdxl": {"steps": 28, "cfg": 5.5, "sampler": "euler_ancestral", "scheduler": "karras", "clip_type": "sdxl"},
+    "zimage": {"steps": 8, "cfg": 1.0, "sampler": "res_multistep", "scheduler": "simple", "clip_type": "lumina2"},
+    "krea2": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "clip_type": "krea2"},
 }
 ACCEL_PRESETS: dict[str, dict[str, Any]] = {
     "8step": {"label": "8步 DMD (稳)", "steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple"},
@@ -299,17 +301,27 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
     m_vae = _pick_first(vaes, ["moss", "flux2", "flux_2", "ae.safetensors", "ae"], ("qwen_image",)) or _pick_first(vaes, ["vae"], ("qwen_image", "2.1", "2_1"))
 
     q_unet = _pick_prefer_bf16(unets, ["qwen_image_2.1", "qwen_image_2_1", "qwen_image"])
-    q_clip = _pick_first(clips, ["qwen3vl_8b", "qwen3_vl_8b", "qwen3vl", "qwen_2.5_vl"], ("06b", "qwen_3_5", "qwen3.5"))
+    q_clip = _pick_first(clips, ["qwen3vl_8b", "qwen3_vl_8b", "qwen3vl", "qwen_2.5_vl"], ("06b", "4b", "qwen_3_5", "qwen3.5"))
     q_vae = _pick_first(
         vaes,
         ["qwen_image_2.1_vae", "qwen_image_2_1_vae", "texture_fix_vae_for_qwen_image_2.1"],
         ("qwen_image_vae", "flux2"),
     )
 
+    z_unet = _pick_prefer_bf16(unets, ["z_image_turbo", "z_image", "zimage"])
+    z_clip = _pick_first(clips, ["qwen_3_4b", "qwen3_4b"], ("vl", "06b", "9b", "8b"))
+    z_vae = _pick_first(vaes, ["ae.safetensors", "z_image", "zimage"], ("flux2", "flux_2", "qwen_image", "2.1", "2_1"))
+
+    k_unet = _pick_prefer_bf16(unets, ["krea2_turbo", "krea2", "krea_2"])
+    k_clip = _pick_first(clips, ["qwen3vl_4b", "qwen3_vl_4b", "krea2"], ("8b", "9b", "06b"))
+    k_vae = _pick_first(vaes, ["qwen_image_vae", "krea2", "krea"], ("2.1", "2_1", "flux2", "flux_2", "texture_fix"))
+
     return {
         "anima": {"ready": bool(a_unet and a_clip and a_vae), "unet": a_unet, "clip": a_clip, "vae": a_vae, "defaults": dict(MODEL_DEFAULTS["anima"])},
         "moss": {"ready": bool(m_unet and m_clip and m_vae), "unet": m_unet, "clip": m_clip, "vae": m_vae, "defaults": dict(MODEL_DEFAULTS["moss"])},
         "qwen21": {"ready": bool(q_unet and q_clip and q_vae), "unet": q_unet, "clip": q_clip, "vae": q_vae, "defaults": dict(MODEL_DEFAULTS["qwen21"])},
+        "zimage": {"ready": bool(z_unet and z_clip and z_vae), "unet": z_unet, "clip": z_clip, "vae": z_vae, "defaults": dict(MODEL_DEFAULTS["zimage"])},
+        "krea2": {"ready": bool(k_unet and k_clip and k_vae), "unet": k_unet, "clip": k_clip, "vae": k_vae, "defaults": dict(MODEL_DEFAULTS["krea2"])},
         "sdxl": {
             "ready": bool(ckpts),
             "checkpoint": _pick_first(ckpts, ["zuki", "illustrious", "ill", "wai"]) or (ckpts[0] if ckpts else None),
@@ -1146,6 +1158,22 @@ def build_workflow(
                 else:
                     latent_id = add("EmptyLatentImage", {"width": w, "height": h, "batch_size": 1})
                 pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
+        elif model in ("zimage", "krea2"):
+            if model == "zimage":
+                model_id = add("ModelSamplingAuraFlow", {"model": [model_id, 0], "shift": 3.0})
+            pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
+            if eff_cfg <= 1.001 or not (negative_prompt or "").strip():
+                neg_id = add("ConditioningZeroOut", {"conditioning": [pos_id, 0]})
+            else:
+                neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
+            if ref_image_name:
+                load_id = add("LoadImage", {"image": ref_image_name})
+                scale_id = add("ImageScale", {"image": [load_id, 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"})
+                latent_id = add("VAEEncode", {"pixels": [scale_id, 0], "vae": [vae_id, 0]})
+            else:
+                latent_cls = "EmptySD3LatentImage" if model == "zimage" else "EmptyLatentImage"
+                latent_id = add(latent_cls, {"width": w, "height": h, "batch_size": 1})
+            pos_ref, neg_ref, latent_ref = [pos_id, 0], [neg_id, 0], [latent_id, 0]
         else:
             pos_id = add("CLIPTextEncode", {"text": prompt, "clip": [clip_id, 0]})
             neg_id = add("CLIPTextEncode", {"text": negative_prompt, "clip": [clip_id, 0]})
@@ -1703,10 +1731,10 @@ def generate_km_configs(
         'TEXT_ENCODE = {"memory": "offload", "dtype": "bf16"}',
     ]
 
-    data_py = "# Auto-generated by Latent Mini v5.1 (data caching config)\n" + "\n".join(shared_lines) + "\n"
+    data_py = "# Auto-generated by Latent Mini v5.2 (data caching config)\n" + "\n".join(shared_lines) + "\n"
 
     train_lines = [
-        "# Auto-generated by Latent Mini v5.1 (MOSS-Image-SFT LoRA config)",
+        "# Auto-generated by Latent Mini v5.2 (MOSS-Image-SFT LoRA config)",
         f"WEIGHTS = {weights_dir!r}",
         'VARIANT = "sft"',
         f"TRANSFORMER = {transformer!r}",
@@ -2433,7 +2461,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.1 · 登录</title>
+<title>Latent Mini v5.2 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2452,7 +2480,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v5.1</span></div>
+  <div class="brand">Latent Mini <span class="ver">v5.2</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -2480,7 +2508,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.1</title>
+<title>Latent Mini v5.2</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -2499,7 +2527,7 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.4
 .vbtn{border:none;background:transparent;color:var(--mut);font-weight:700;font-size:13px;min-height:40px;border-radius:10px;cursor:pointer;white-space:nowrap;padding:0 4px}
 .vbtn.active{background:rgba(124,140,255,.22);color:#fff}
 .tabs{display:grid;grid-template-columns:repeat(2,1fr);gap:7px;margin-bottom:12px}
-@media(min-width:560px){.tabs{grid-template-columns:repeat(4,1fr)}}
+@media(min-width:560px){.tabs{grid-template-columns:repeat(3,1fr)}}
 .seg,.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .seg{margin-top:10px}.grid2{margin-top:10px;gap:9px}
 .tab{border:1px solid var(--line);background:var(--card);color:var(--mut);border-radius:var(--r);padding:10px 8px;cursor:pointer;text-align:left;min-height:58px}
@@ -2604,7 +2632,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v5.1</span></div>
+    <div class="brand">Latent Mini <span class="ver">v5.2</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -2624,6 +2652,8 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <button class="tab" id="tabMoss" type="button" data-model="moss"><span class="tab-t">MOSS-Image</span><span class="tab-s"><span class="dot" id="dotMoss"></span><span id="stMoss">检测中</span></span></button>
       <button class="tab" id="tabQwen" type="button" data-model="qwen21"><span class="tab-t">Qwen-Image-2.1</span><span class="tab-s"><span class="dot" id="dotQwen"></span><span id="stQwen">检测中</span></span></button>
       <button class="tab" id="tabSdxl" type="button" data-model="sdxl"><span class="tab-t">🌸 SDXL/ILL</span><span class="tab-s"><span class="dot" id="dotSdxl"></span><span id="stSdxl">检测中</span></span></button>
+      <button class="tab" id="tabZimg" type="button" data-model="zimage"><span class="tab-t">⚡ Z-Image</span><span class="tab-s"><span class="dot" id="dotZimg"></span><span id="stZimg">检测中</span></span></button>
+      <button class="tab" id="tabKrea2" type="button" data-model="krea2"><span class="tab-t">🎨 Krea 2</span><span class="tab-s"><span class="dot" id="dotKrea2"></span><span id="stKrea2">检测中</span></span></button>
     </div>
     <div id="sdxlCkptCard" class="card hidden">
       <div class="lbl">底模 (Checkpoint) <span class="sub" id="sdxlCkptSub">CLIP Skip -2</span></div>
@@ -2712,8 +2742,8 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       <details id="advDetails"><summary>高级参数</summary>
         <div class="grid2">
           <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="seed" value="-1"></div>
-          <div class="field" style="margin-top:0"><label>CLIP 类型</label><select id="clipType"><option value="stable_diffusion">stable_diffusion</option><option value="moss_image">moss_image</option><option value="qwen_image">qwen_image</option><option value="sdxl">sdxl</option><option value="flux">flux</option></select></div>
-          <div class="field" style="margin-top:0"><label>Sampler</label><select id="sampler"><option value="euler">euler</option><option value="euler_ancestral">euler_ancestral</option><option value="er_sde">er_sde</option><option value="dpmpp_2m">dpmpp_2m</option><option value="dpmpp_2m_sde">dpmpp_2m_sde</option><option value="uni_pc">uni_pc</option></select></div>
+          <div class="field" style="margin-top:0"><label>CLIP 类型</label><select id="clipType"><option value="stable_diffusion">stable_diffusion</option><option value="moss_image">moss_image</option><option value="qwen_image">qwen_image</option><option value="sdxl">sdxl</option><option value="lumina2">lumina2</option><option value="krea2">krea2</option><option value="flux">flux</option></select></div>
+          <div class="field" style="margin-top:0"><label>Sampler</label><select id="sampler"><option value="euler">euler</option><option value="res_multistep">res_multistep</option><option value="euler_ancestral">euler_ancestral</option><option value="er_sde">er_sde</option><option value="dpmpp_2m">dpmpp_2m</option><option value="dpmpp_2m_sde">dpmpp_2m_sde</option><option value="uni_pc">uni_pc</option></select></div>
           <div class="field" style="margin-top:0"><label>Scheduler</label><select id="scheduler"><option value="simple">simple</option><option value="normal">normal</option><option value="karras">karras</option><option value="beta">beta</option><option value="sgm_uniform">sgm_uniform</option></select></div>
         </div>
         <div class="field" style="margin-top:10px"><label>可选叠加 LoRA</label><select id="extraLora"><option value="">不使用</option></select></div>
@@ -2888,12 +2918,16 @@ const $ = id => document.getElementById(id);
 const DEFAULT_NEG_SDXL = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, jpeg artifacts, signature, watermark, blurry";
 const PROMPT_PH_DEFAULT = "描述你想生成的画面...";
 const PROMPT_PH_SDXL = "masterpiece, best quality, amazing quality, very aesthetic, absurdres, 1girl, ...";
+const PROMPT_PH_ZIMG = "支持中文大白话直出，例如：黄昏的海边，一个银发少女站在栈桥上回眸微笑，电影感暖光，细节丰富...";
+const PROMPT_PH_KREA2 = "建议英文自然语言，画风可加 Style: 前缀，例如：Style: cinematic anime illustration. A young woman standing in a sunlit cafe...";
 const NEG_PH_DEFAULT = "不希望出现的元素...";
 const DEF = {
   anima: { steps: 10, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "stable_diffusion" },
   moss: { steps: 25, cfg: 2.5, sampler: "er_sde", scheduler: "simple", clip_type: "moss_image" },
   qwen21: { steps: 25, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "qwen_image" },
-  sdxl: { steps: 28, cfg: 5.5, sampler: "euler_ancestral", scheduler: "karras", clip_type: "sdxl" }
+  sdxl: { steps: 28, cfg: 5.5, sampler: "euler_ancestral", scheduler: "karras", clip_type: "sdxl" },
+  zimage: { steps: 8, cfg: 1.0, sampler: "res_multistep", scheduler: "simple", clip_type: "lumina2" },
+  krea2: { steps: 8, cfg: 1.0, sampler: "euler", scheduler: "simple", clip_type: "krea2" }
 };
 const state = {
   model: "anima", width: 1024, height: 1024, models: null, accelMode: "8step",
@@ -2901,7 +2935,9 @@ const state = {
     anima: { ...DEF.anima, negative: "" },
     moss: { ...DEF.moss, negative: "" },
     qwen21: { ...DEF.qwen21, negative: "" },
-    sdxl: { ...DEF.sdxl, negative: DEFAULT_NEG_SDXL, checkpoint: "" }
+    sdxl: { ...DEF.sdxl, negative: DEFAULT_NEG_SDXL, checkpoint: "" },
+    zimage: { ...DEF.zimage, negative: "" },
+    krea2: { ...DEF.krea2, negative: "" }
   },
   refB64: null, refOutput: null, lastFile: null, modalFile: null, timer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
@@ -2983,7 +3019,7 @@ function syncUI() {
   $("denoiseSub").textContent = isQwenRef ? "Qwen 编辑自动 denoise=1.0" : "";
   $("denoise").classList.toggle("dimmed", isQwenRef);
   $("clipType").disabled = (state.model === "sdxl");
-  $("prompt").placeholder = state.model === "sdxl" ? PROMPT_PH_SDXL : PROMPT_PH_DEFAULT;
+  $("prompt").placeholder = state.model === "sdxl" ? PROMPT_PH_SDXL : (state.model === "zimage" ? PROMPT_PH_ZIMG : (state.model === "krea2" ? PROMPT_PH_KREA2 : PROMPT_PH_DEFAULT));
   $("negPrompt").placeholder = state.model === "sdxl" ? DEFAULT_NEG_SDXL : NEG_PH_DEFAULT;
 }
 function applyParams(p) {
@@ -3031,6 +3067,8 @@ function switchModel(m) {
   $("tabMoss").classList.toggle("active", m === "moss");
   $("tabQwen").classList.toggle("active", m === "qwen21");
   $("tabSdxl").classList.toggle("active", m === "sdxl");
+  $("tabZimg").classList.toggle("active", m === "zimage");
+  $("tabKrea2").classList.toggle("active", m === "krea2");
   $("accelCard").classList.toggle("hidden", m !== "moss");
   $("mossLoraCard").classList.toggle("hidden", m !== "moss");
   $("qwenAccelCard").classList.toggle("hidden", m !== "qwen21");
@@ -3099,7 +3137,7 @@ async function loadModels() {
     state.models = d;
     $("connDot").classList.toggle("ok", !!d.comfy_ok);
     $("connTxt").textContent = d.comfy_ok ? "ComfyUI 在线" : "ComfyUI 离线";
-    for (const [k, dot, st] of [["anima", "dotAnima", "stAnima"], ["moss", "dotMoss", "stMoss"], ["qwen21", "dotQwen", "stQwen"], ["sdxl", "dotSdxl", "stSdxl"]]) {
+    for (const [k, dot, st] of [["anima", "dotAnima", "stAnima"], ["moss", "dotMoss", "stMoss"], ["qwen21", "dotQwen", "stQwen"], ["sdxl", "dotSdxl", "stSdxl"], ["zimage", "dotZimg", "stZimg"], ["krea2", "dotKrea2", "stKrea2"]]) {
       const ok = !!(d[k] && d[k].ready);
       $(dot).classList.toggle("ok", ok);
       $(st).textContent = ok ? "已就绪" : "未安装";
@@ -3735,6 +3773,8 @@ $("tabAnima").onclick = () => switchModel("anima");
 $("tabMoss").onclick = () => switchModel("moss");
 $("tabQwen").onclick = () => switchModel("qwen21");
 $("tabSdxl").onclick = () => switchModel("sdxl");
+$("tabZimg").onclick = () => switchModel("zimage");
+$("tabKrea2").onclick = () => switchModel("krea2");
 $("sdxlCkpt").onchange = () => { if (state.saved.sdxl) state.saved.sdxl.checkpoint = $("sdxlCkpt").value || ""; };
 $("negPrompt").addEventListener("input", () => { if (state.saved[state.model]) state.saved[state.model].negative = $("negPrompt").value; });
 $("connBtn").onclick = () => { loadModels(); loadGallery(); };
@@ -4567,7 +4607,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v5.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v5.2 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 

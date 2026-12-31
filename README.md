@@ -38,3 +38,11 @@ MINI_PASS="你的密码" nohup python3 /workspace/app.py > /workspace/app.log 2>
 ## v5.1 新增：🌸 SDXL / ILL 底模支持
 
 - 生图页新增 `🌸 SDXL/ILL` 标签（2×2 移动端网格），自动扫描 `ComfyUI/models/checkpoints/`（优先选中 `ZUKI`/`Illustrious`/`ILL`/`WAI`），走 `CheckpointLoaderSimple` + `CLIPSetLastLayer(-2)` + `LoraLoader`（同步 UNet 与 Text Encoder），支持文生图/图生图与正反向 Danbooru 标签。
+
+## v5.2 新增：⚡ Z-Image Turbo & 🎨 Krea 2 Turbo
+
+- 生图页升级为 6 标签网格（移动端 2×3、桌面端 3×2），新增：
+  - **⚡ Z-Image Turbo**（Apache 2.0，原生中英双语）：`UNETLoader` → `ModelSamplingAuraFlow(shift=3.0)` → `CLIPLoader(lumina2)` + `ConditioningZeroOut` + `EmptySD3LatentImage`，默认 `8步 / CFG 1.0 / res_multistep / simple`。
+  - **🎨 Krea 2 Turbo**（复用 Anima 的 `qwen_image_vae.safetensors`）：`UNETLoader` → `CLIPLoader(krea2)` + `ConditioningZeroOut` + `EmptyLatentImage`，默认 `8步 / CFG 1.0 / euler / simple`。
+- `start.sh` 支持 `WITH_ZIMAGE=1/0` 与 `WITH_KREA2=1/0`，默认断点续传下载 BF16 版本（适配 W7900D `gfx1100`）。
+
