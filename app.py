@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.3.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.4 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -2318,6 +2318,7 @@ def compute_recommended_params(n_images: int) -> dict[str, Any]:
         "flip": False,
         "fused_qkv": "auto",
         "caption_variants": 1,
+        "tunable_op": True,
     }
 
 
@@ -2414,6 +2415,11 @@ def normalize_train_params(raw: dict[str, Any], n_images: int) -> dict[str, Any]
         "caption_mode": caption_mode,
         "caption_variants": cap_vars,
         "fused_qkv": fused_qkv,
+        "tunable_op": (
+            raw["tunable_op"]
+            if isinstance(raw.get("tunable_op"), bool)
+            else str(raw.get("tunable_op", "1")).strip().lower() not in ("0", "false", "no", "off")
+        ),
         "log_every": 1 if steps <= 50 else 10,
     }
 
@@ -2904,7 +2910,12 @@ def _find_exported_safetensors(runs_dir: str, run_name: str, parsed_path: str | 
     return None
 
 
-def _run_km_step(phase: str, cmd: list[str], cwd: str) -> tuple[int, str | None]:
+def _run_km_step(
+    phase: str,
+    cmd: list[str],
+    cwd: str,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str | None]:
     global TRAIN_PROC
     with TRAIN_LOCK:
         if TRAIN_STATE.get("stop_requested"):
@@ -2916,6 +2927,8 @@ def _run_km_step(phase: str, cmd: list[str], cwd: str) -> tuple[int, str | None]
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -3089,10 +3102,20 @@ def _train_worker(
         if rc != 0:
             raise RuntimeError(f"Latent 缓存失败（退出码 {rc}）")
 
+        train_env: dict[str, str] = {}
+        if params.get("tunable_op"):
+            base_dir = os.path.dirname(os.path.abspath(TRAIN_DIR))
+            os.makedirs(base_dir, exist_ok=True)
+            tune_csv = os.path.join(base_dir, ".tunableop_gfx1100.csv")
+            train_env["PYTORCH_TUNABLEOP_ENABLED"] = "1"
+            train_env["PYTORCH_TUNABLEOP_FILENAME"] = tune_csv
+            _train_append_log(f"[TunableOp] 已开启 AMD 矩阵调优（缓存：{tune_csv}，首轮预热稍慢）")
+
         rc, exported_path = _run_km_step(
             "training",
             [KM_KOGINE, "run", "scripts/train/moss.py", "--config", train_py],
             KM_REPO,
+            extra_env=train_env or None,
         )
         if _train_snapshot().get("stop_requested"):
             raise InterruptedError("已手动停止训练")
@@ -3457,7 +3480,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.3.1</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.4</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -3750,6 +3773,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
         <input type="text" id="trOutName" placeholder="例如 my_moss_style">
       </div>
       <label class="chk-row"><input type="checkbox" id="trOverwrite"> 允许覆盖同名 .safetensors 文件</label>
+      <label class="chk-row"><input type="checkbox" id="trTunableOp" checked> ⚡ AMD 矩阵调优 (TunableOp，首轮预热慢~1分钟)</label>
       <div class="seg" style="margin-top:10px">
         <button type="button" id="trParamAuto" class="active">默认推荐</button>
         <button type="button" id="trParamManual">手动调参</button>
@@ -4837,6 +4861,7 @@ async function startTraining() {
     job_id: state.trJobId,
     out_name: outName,
     overwrite: $("trOverwrite").checked,
+    tunable_op: $("trTunableOp").checked,
     caption_mode: state.trCaptionMode,
     param_mode: state.trParamMode,
   };
@@ -6683,7 +6708,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v6.3.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.4 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
