@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.4 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v7.0 — 3D Studio (Pixal3D + TRELLIS.2 + Hunyuan3D-2.1 Paint ROCm) + image gen + LoRA web UI."""
 from __future__ import annotations
 
 import base64
@@ -29,12 +29,18 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+APP_VERSION = "v7.0"
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "7860"))
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFY_DIR = os.environ.get("COMFY_DIR", "/workspace/ComfyUI")
 GEN_TIMEOUT = float(os.environ.get("GEN_TIMEOUT", "420"))
+GEN_3D_TIMEOUT = float(os.environ.get("GEN_3D_TIMEOUT", "1800"))
 MINI_PASS = os.environ.get("MINI_PASS", "")
+DEFAULT_VIEW = os.environ.get("DEFAULT_VIEW", "3d").strip().lower()
+if DEFAULT_VIEW not in ("gen", "3d", "lora", "train"):
+    DEFAULT_VIEW = "3d"
+VIEWER_JS_PATH = os.environ.get("VIEWER_JS_PATH", "/workspace/model-viewer.min.js")
 TRAIN_DIR = os.environ.get("TRAIN_DIR", "/workspace/train_datasets")
 MY_LORAS_DIR = os.environ.get("MY_LORAS_DIR", "/workspace/my_loras")
 KM_REPO = os.environ.get("KM_REPO", "/workspace/KohakuMossTrainer")
@@ -128,13 +134,58 @@ MOSS_EDIT_PRESET: dict[str, Any] = {
 GLB_EXTS = {".glb"}
 HY3D_MV_FILENAME = "hunyuan3d-dit-v2-mv_fp16.safetensors"
 HY3D_MV_URL = "https://hf-mirror.com/Comfy-Org/Hunyuan-3D-2.0/resolve/main/split_files/hunyuan3d-dit-v2-mv_fp16.safetensors"
-MAX_3D_CKPT_BYTES = 12 * 1024 * 1024 * 1024  # 12 GB cap for 3D checkpoints
+MAX_3D_CKPT_BYTES = 16 * 1024 * 1024 * 1024  # 16 GB cap for BF16 3D models
 HY3D_OUT_SUBDIR = "latent_mini_3d"
+T3D_OUT_SUBDIR = "3d"
+ALLOWED_3D_ENGINES = {"pixal3d_mv", "pixal3d", "trellis2", "hy3d_mv"}
+ALLOWED_3D_TEX_MODES = {"native", "paint", "mesh"}
 HY3D_QUALITY_PRESETS: dict[str, dict[str, Any]] = {
     "fast": {"label": "快速草稿", "steps": 15, "octree_resolution": 192, "resolution": 3072, "cfg": 7.5},
     "std": {"label": "标准清晰", "steps": 25, "octree_resolution": 256, "resolution": 3072, "cfg": 7.5},
     "hq": {"label": "精细建模", "steps": 30, "octree_resolution": 320, "resolution": 4096, "cfg": 7.5},
     "ultra": {"label": "超精测试", "steps": 40, "octree_resolution": 512, "resolution": 4096, "cfg": 5.5},
+}
+T3D_QUALITY_PRESETS: dict[str, dict[str, Any]] = {
+    "fast": {
+        "label": "快速草稿",
+        "struct_res": "32",
+        "upsample_res": 1024,
+        "remesh_res": 384,
+        "steps_struct": 8,
+        "steps_shape": 12,
+        "steps_upsample": 8,
+        "steps_tex": 8,
+    },
+    "std": {
+        "label": "标准清晰",
+        "struct_res": "32",
+        "upsample_res": 1024,
+        "remesh_res": 512,
+        "steps_struct": 12,
+        "steps_shape": 16,
+        "steps_upsample": 12,
+        "steps_tex": 12,
+    },
+    "hq": {
+        "label": "精细建模",
+        "struct_res": "32",
+        "upsample_res": 1536,
+        "remesh_res": 768,
+        "steps_struct": 12,
+        "steps_shape": 20,
+        "steps_upsample": 12,
+        "steps_tex": 12,
+    },
+    "ultra": {
+        "label": "48GB 满血",
+        "struct_res": "32",  # Avoid upstream Trellis2UpsampleStage 64-grid overflow (ComfyUI #16100)
+        "upsample_res": 1536,
+        "remesh_res": 768,
+        "steps_struct": 16,
+        "steps_shape": 24,
+        "steps_upsample": 16,
+        "steps_tex": 16,
+    },
 }
 
 
@@ -358,6 +409,244 @@ def check_hy3d_paint_available(comfy_url: str | None = None) -> bool:
         return False
 
 
+def _get_comfy_version(comfy_url: str | None = None) -> str | None:
+    try:
+        data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/system_stats", 2.0)
+        if isinstance(data, dict):
+            sys_info = data.get("system")
+            if isinstance(sys_info, dict) and sys_info.get("comfyui_version"):
+                return str(sys_info["comfyui_version"])
+    except Exception:
+        pass
+    return None
+
+
+def _node_exists(class_type: str, comfy_url: str | None = None) -> bool:
+    try:
+        data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/{urllib.parse.quote(class_type)}", 2.0)
+        return isinstance(data, dict) and bool(data)
+    except Exception:
+        return False
+
+
+def _node_supports_input(class_type: str, field_name: str, comfy_url: str | None = None) -> bool:
+    try:
+        data = _http_get_json(f"{(comfy_url or COMFY_URL).rstrip('/')}/object_info/{urllib.parse.quote(class_type)}", 2.0)
+        node = data.get(class_type) if isinstance(data, dict) else None
+        inp = node.get("input", {}) if isinstance(node, dict) else {}
+        for bucket in ("required", "optional"):
+            sec = inp.get(bucket)
+            if isinstance(sec, dict) and field_name in sec:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _coerce_combo_from_options(opts: list[Any], value: int) -> int | str:
+    if opts:
+        if any(type(o) is int and o == value for o in opts):
+            return value
+        if str(value) in opts:
+            return str(value)
+    return str(value)
+
+
+def _node_combo_options(info_map: dict[str, Any], class_type: str, field_name: str) -> list[Any]:
+    node = info_map.get(class_type)
+    inp = node.get("input", {}) if isinstance(node, dict) else {}
+    for bucket in ("required", "optional"):
+        sec = inp.get(bucket)
+        if isinstance(sec, dict) and field_name in sec:
+            return _extract_combo_options(sec[field_name])
+    return []
+
+
+def _check_3d_nodes(comfy_url: str | None = None) -> dict[str, Any]:
+    base = (comfy_url or COMFY_URL).rstrip("/")
+    comfy_ver = _get_comfy_version(base)
+    info_map: dict[str, Any] = {}
+    try:
+        raw = _http_get_json(f"{base}/object_info", 5.0)
+        if isinstance(raw, dict):
+            info_map = raw
+    except Exception:
+        info_map = {}
+
+    def has(*names: str) -> bool:
+        return all(n in info_map and isinstance(info_map.get(n), dict) for n in names)
+
+    rm_node = info_map.get("RemoveBackground") if isinstance(info_map.get("RemoveBackground"), dict) else {}
+    rm_inp = rm_node.get("input", {}) if isinstance(rm_node, dict) else {}
+    rm_has_res = any(isinstance(rm_inp.get(b), dict) and "resolution" in rm_inp.get(b, {}) for b in ("required", "optional"))
+
+    return {
+        "comfy_version": comfy_ver,
+        "pixal3d_mv": has("Pixal3DMultiViewConditioning"),
+        "pixal3d": has("Pixal3DConditioning"),
+        "trellis2": has("Trellis2Conditioning"),
+        "trellis_core": has(
+            "EmptyTrellis2LatentStructure",
+            "Trellis2ShapeStage",
+            "Trellis2UpsampleStage",
+            "VaeDecodeStructureTrellis2",
+            "VaeDecodeShapeTrellis",
+            "CFGOverride",
+            "RescaleCFG",
+            "ModelSamplingSD3",
+        ),
+        "trellis_tex": has("Trellis2TextureStage", "VaeDecodeTextureTrellis"),
+        "post_mesh": has("GetMeshInfo", "RemeshMesh", "DecimateMesh", "MeshSmoothNormals", "UnwrapMesh"),
+        "pbr_bake": has("BakeTextureFromVoxel", "BakeNormalMapFromMesh", "BakeAmbientOcclusion", "ApplyTextureToMesh"),
+        "bg_remove": has("LoadBackgroundRemovalModel", "RemoveBackground", "ImageCropToMask"),
+        "rm_has_res": rm_has_res,
+        "moge": has("LoadMoGeModel", "MoGeInference", "MoGeGeometryToFOV"),
+        "save_3d_adv": has("MeshToFile3D", "Save3DAdvanced"),
+        "save_glb": has("SaveGLB"),
+        "hy3d_mv": has("Hunyuan3Dv2ConditioningMultiView", "SaveGLB"),
+        "hy3d_paint": has("Hunyuan3DPaintLoaderROCm", "Hunyuan3DPaintROCm"),
+        "paint_view_res_opts": _node_combo_options(info_map, "Hunyuan3DPaintLoaderROCm", "view_resolution"),
+        "paint_tex_size_opts": _node_combo_options(info_map, "Hunyuan3DPaintLoaderROCm", "texture_size"),
+    }
+
+
+def _describe_3d_file(files: list[str], patterns: list[str], exclude: tuple[str, ...] = ()) -> dict[str, Any]:
+    f = _pick_prefer_bf16(files, patterns, exclude)
+    low = (f or "").lower()
+    return {
+        "ready": bool(f),
+        "file": f,
+        "precision": ("bf16" if "bf16" in low else ("int8" if "int8" in low else ("fp16" if "fp16" in low else ("fp32" if "fp32" in low else "")))),
+    }
+
+
+def discover_3d_stack(
+    comfy_dir: str | None = None,
+    comfy_url: str | None = None,
+    check_remote: bool = True,
+    comfy_ok: bool | None = None,
+) -> dict[str, Any]:
+    unets = _scan_safetensors("diffusion_models", comfy_dir)
+    vaes = _scan_safetensors("vae", comfy_dir)
+    clips = _scan_safetensors("clip_vision", comfy_dir)
+    bgs = _scan_safetensors("background_removal", comfy_dir)
+    geos = _scan_safetensors("geometry_estimation", comfy_dir)
+    ckpts = _scan_safetensors("checkpoints", comfy_dir)
+
+    p3d_mv = _describe_3d_file(unets, ["pixal3d_multiview", "pixal3d_mv"])
+    p3d_sv = _describe_3d_file(unets, ["pixal3d_bf16", "pixal3d_int8", "pixal3d"], ("multiview", "_mv"))
+    tr2 = _describe_3d_file(unets, ["trellis_2", "trellis2"], ("vae", "shape", "texture"))
+    shape_vae = _describe_3d_file(vaes, ["trellis_2_shape_vae", "trellis2_shape_vae"])
+    tex_vae = _describe_3d_file(vaes, ["trellis_2_texture_vae", "trellis2_texture_vae"])
+    dino = _describe_3d_file(clips, ["dino_v3_l_naf", "dino_v3_vit_l", "dino_v3", "dinov3"])
+    birefnet = _describe_3d_file(bgs, ["birefnet"])
+    moge = _describe_3d_file(geos, ["moge_2", "moge2", "moge"])
+    hy3d = _match_hy3d_mv(ckpts)
+
+    online = (check_comfy_ok(comfy_url) if comfy_ok is None else bool(comfy_ok)) if check_remote else False
+    nodes = _check_3d_nodes(comfy_url) if online else None
+
+    shared_ok = bool(shape_vae["ready"] and tex_vae["ready"] and dino["ready"])
+
+    def _engine_missing(key: str) -> list[str]:
+        miss: list[str] = []
+        if key == "pixal3d_mv":
+            if not p3d_mv["ready"]:
+                miss.append("pixal3d_multiview 模型")
+            if not shape_vae["ready"]:
+                miss.append("shape VAE")
+            if not dino["ready"]:
+                miss.append("DINOv3 视觉编码器")
+            if nodes is not None and not (
+                nodes["pixal3d_mv"] and nodes["trellis_core"] and nodes["post_mesh"] and (nodes["save_3d_adv"] or nodes["save_glb"])
+            ):
+                miss.append("ComfyUI 原生节点 (需 >=0.48.0)")
+        elif key == "pixal3d":
+            if not p3d_sv["ready"]:
+                miss.append("pixal3d 单图模型")
+            if not shape_vae["ready"]:
+                miss.append("shape VAE")
+            if not dino["ready"]:
+                miss.append("DINOv3 视觉编码器")
+            if not moge["ready"]:
+                miss.append("MoGe-2 相机估计")
+            if nodes is not None and not (
+                nodes["pixal3d"] and nodes["moge"] and nodes["trellis_core"] and nodes["post_mesh"] and (nodes["save_3d_adv"] or nodes["save_glb"])
+            ):
+                miss.append("ComfyUI 原生节点 (需 >=0.48.0)")
+        elif key == "trellis2":
+            if not tr2["ready"]:
+                miss.append("trellis_2 模型")
+            if not shape_vae["ready"]:
+                miss.append("shape VAE")
+            if not dino["ready"]:
+                miss.append("DINOv3 视觉编码器")
+            if nodes is not None and not (
+                nodes["trellis2"] and nodes["trellis_core"] and nodes["post_mesh"] and (nodes["save_3d_adv"] or nodes["save_glb"])
+            ):
+                miss.append("ComfyUI 原生节点 (需 >=0.48.0)")
+        elif key == "hy3d_mv":
+            if not hy3d["ready"]:
+                miss.append(HY3D_MV_FILENAME)
+            if nodes is not None and not nodes["hy3d_mv"]:
+                miss.append("Hunyuan3D 原生节点")
+        return miss
+
+    engines: dict[str, dict[str, Any]] = {
+        "pixal3d_mv": {
+            "label": "Pixal3D 多视图",
+            "license": "学术/非商用 (不含 EU)",
+            "commercial": False,
+            "multiview": True,
+            **p3d_mv,
+            "missing": _engine_missing("pixal3d_mv"),
+        },
+        "pixal3d": {
+            "label": "Pixal3D 单图",
+            "license": "学术/非商用 (不含 EU)",
+            "commercial": False,
+            "multiview": False,
+            **p3d_sv,
+            "missing": _engine_missing("pixal3d"),
+        },
+        "trellis2": {
+            "label": "TRELLIS.2 单图",
+            "license": "MIT 可商用",
+            "commercial": True,
+            "multiview": False,
+            **tr2,
+            "missing": _engine_missing("trellis2"),
+        },
+        "hy3d_mv": {
+            "label": "Hunyuan3D-2mv 白模",
+            "license": "商业友好 (<1亿 MAU)",
+            "commercial": True,
+            "multiview": True,
+            "ready": bool(hy3d["ready"]),
+            "file": hy3d["file"],
+            "precision": "fp16" if hy3d["ready"] else "",
+            "missing": _engine_missing("hy3d_mv"),
+        },
+    }
+    for k, eng in engines.items():
+        eng["usable"] = len(eng["missing"]) == 0
+
+    return {
+        "shared_ok": shared_ok,
+        "helpers": {
+            "shape_vae": shape_vae,
+            "texture_vae": tex_vae,
+            "dino_v3": dino,
+            "birefnet": birefnet,
+            "moge2": moge,
+        },
+        "nodes": nodes,
+        "engines": engines,
+        "presets": T3D_QUALITY_PRESETS,
+        "hy3d_presets": HY3D_QUALITY_PRESETS,
+    }
+
+
 def _extract_combo_options(raw: Any) -> list[Any]:
     """Support both ComfyUI V1 ([[opts...], meta]) and V3 (['COMBO', {'options': [opts...]}]) schemas."""
     if not isinstance(raw, list) or not raw:
@@ -446,6 +735,8 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
 
     sdxl_ckpts = [c for c in ckpts if "hunyuan3d" not in c.lower() and "hy3d" not in c.lower() and "hunyuan_3d" not in c.lower()]
     comfy_ok = check_comfy_ok(comfy_url) if check_remote else False
+    stack3d = discover_3d_stack(comfy_dir=comfy_dir, comfy_url=comfy_url, check_remote=check_remote, comfy_ok=comfy_ok)
+    nodes3d = stack3d.get("nodes") or {}
     return {
         "anima": {"ready": bool(a_unet and a_clip and a_vae), "unet": a_unet, "clip": a_clip, "vae": a_vae, "defaults": dict(MODEL_DEFAULTS["anima"])},
         "moss": {"ready": bool(m_unet and m_clip and m_vae), "unet": m_unet, "clip": m_clip, "vae": m_vae, "defaults": dict(MODEL_DEFAULTS["moss"])},
@@ -474,13 +765,16 @@ def discover_models(comfy_dir: str | None = None, comfy_url: str | None = None, 
         },
         "hy3d_mv": {
             **_match_hy3d_mv(ckpts),
-            "node_ok": (check_hy3d_mv_available(comfy_url) if (check_remote and comfy_ok) else None),
-            "paint_node_ok": (check_hy3d_paint_available(comfy_url) if (check_remote and comfy_ok) else None),
+            "node_ok": (bool(nodes3d.get("hy3d_mv")) if (check_remote and comfy_ok) else None),
+            "paint_node_ok": (bool(nodes3d.get("hy3d_paint")) if (check_remote and comfy_ok) else None),
         },
+        "stack3d": stack3d,
         "qwen_accel": _match_qwen_accel(loras),
         "loras": loras,
         "comfy_ok": comfy_ok,
         "auth_enabled": _auth_enabled(),
+        "version": APP_VERSION,
+        "default_view": DEFAULT_VIEW,
     }
 
 
@@ -1925,22 +2219,439 @@ def build_3d_workflow(
     return wf, meta
 
 
-def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float) -> dict[str, str]:
+def build_pixal_trellis_workflow(
+    engine: str,
+    views: dict[str, str],
+    quality: str = "hq",
+    texture_mode: str = "native",
+    texture_size: int = 2048,
+    target_faces: int = 100000,
+    bg_remove: bool = True,
+    fov: float = 20.0,
+    seed: int | str | None = None,
+    struct_res: str | None = None,
+    upsample_res: int | None = None,
+    remesh_res: int | None = None,
+    steps_struct: int | None = None,
+    steps_shape: int | None = None,
+    steps_upsample: int | None = None,
+    steps_tex: int | None = None,
+    models_info: dict[str, Any] | None = None,
+    nodes_info: dict[str, Any] | None = None,
+    comfy_dir: str | None = None,
+    comfy_url: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    eng_key = str(engine or "pixal3d_mv").strip().lower()
+    if eng_key not in ("pixal3d_mv", "pixal3d", "trellis2"):
+        raise ValueError(f"不支持的 3D 引擎：{eng_key}")
+    tex_mode = str(texture_mode or "native").strip().lower()
+    if tex_mode not in ALLOWED_3D_TEX_MODES:
+        tex_mode = "native"
+
+    info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
+    s3d = info.get("stack3d") if isinstance(info.get("stack3d"), dict) else discover_3d_stack(comfy_dir=comfy_dir, check_remote=False)
+    engines_map = s3d.get("engines") or {}
+    helpers = s3d.get("helpers") or {}
+    eng_entry = engines_map.get(eng_key) or {}
+    if not eng_entry.get("ready") or not eng_entry.get("file"):
+        raise ValueError(f"未找到 {eng_entry.get('label', eng_key)} 模型权重，请先运行 start_3d.sh 部署 3D 模型栈。")
+
+    shape_vae_file = (helpers.get("shape_vae") or {}).get("file")
+    tex_vae_file = (helpers.get("texture_vae") or {}).get("file")
+    dino_file = (helpers.get("dino_v3") or {}).get("file")
+    birefnet_file = (helpers.get("birefnet") or {}).get("file")
+    moge_file = (helpers.get("moge2") or {}).get("file")
+    if not shape_vae_file or not dino_file:
+        raise ValueError("缺少共享编码器（trellis_2_shape_vae_bf16 / dino_v3_L_naf_fp32），请先运行 start_3d.sh。")
+    if tex_mode == "native" and not tex_vae_file:
+        raise ValueError("原生 PBR 贴图需要 trellis_2_texture_vae_bf16.safetensors，请切换为「仅白模」或先运行 start_3d.sh。")
+    if eng_key == "pixal3d" and not moge_file:
+        raise ValueError("Pixal3D 单图需要 moge_2_vitl_normal_fp16.safetensors，请先运行 start_3d.sh。")
+
+    nodes = nodes_info if nodes_info is not None else (s3d.get("nodes") or _check_3d_nodes(comfy_url))
+    if eng_key == "pixal3d_mv" and not nodes.get("pixal3d_mv"):
+        raise ValueError("当前 ComfyUI 缺少 Pixal3DMultiViewConditioning 节点（需 ComfyUI >= 0.48.0）。")
+    if eng_key == "pixal3d" and not (nodes.get("pixal3d") and nodes.get("moge")):
+        raise ValueError("当前 ComfyUI 缺少 Pixal3DConditioning 或 MoGe 节点（需 ComfyUI >= 0.48.0）。")
+    if eng_key == "trellis2" and not nodes.get("trellis2"):
+        raise ValueError("当前 ComfyUI 缺少 Trellis2Conditioning 节点（需 ComfyUI >= 0.48.0）。")
+    if not nodes.get("trellis_core"):
+        raise ValueError("当前 ComfyUI 缺少 TRELLIS.2 核心采样/解码节点（需 ComfyUI >= 0.48.0）。")
+    if not nodes.get("post_mesh"):
+        raise ValueError("当前 ComfyUI 缺少 RemeshMesh / MeshSmoothNormals / UnwrapMesh 节点（需 ComfyUI >= 0.48.0）。")
+    if tex_mode == "native" and not (nodes.get("trellis_tex") and nodes.get("pbr_bake")):
+        raise ValueError("当前 ComfyUI 缺少原生 PBR 贴图烘焙节点（需 ComfyUI >= 0.48.0），可先切换为「Hy3D-2.1 重上色」或「仅白模」。")
+    if tex_mode == "paint" and not nodes.get("hy3d_paint"):
+        raise ValueError("未检测到 Hunyuan3D-2.1 Paint 重上色节点（ComfyUI-3D-rocm），请先安装插件并重启 ComfyUI。")
+    use_save_3d_adv = bool(nodes.get("save_3d_adv"))
+    if not use_save_3d_adv and not nodes.get("save_glb"):
+        raise ValueError("当前 ComfyUI 缺少 Save3DAdvanced / SaveGLB 导出节点。")
+    use_bg_rm = bool(bg_remove and birefnet_file and nodes.get("bg_remove"))
+
+    clean_views = {k: str(v).strip() for k, v in (views or {}).items() if k in ("front", "left", "back", "right") and v and str(v).strip()}
+    if not clean_views.get("front"):
+        raise ValueError("请至少上传「正面」参考图。")
+
+    preset = T3D_QUALITY_PRESETS.get(str(quality or "hq").lower(), T3D_QUALITY_PRESETS["hq"])
+    eff_struct_res = str(struct_res or preset["struct_res"])
+    if eff_struct_res not in ("32", "64"):
+        eff_struct_res = "32"
+    try:
+        eff_upsample = int(upsample_res or preset["upsample_res"])
+        if eff_upsample not in (1024, 1536):
+            eff_upsample = 1536 if eff_upsample > 1280 else 1024
+    except (TypeError, ValueError):
+        eff_upsample = int(preset["upsample_res"])
+    try:
+        eff_remesh = int(remesh_res or preset["remesh_res"])
+        eff_remesh = max(256, min(1024, eff_remesh))
+    except (TypeError, ValueError):
+        eff_remesh = int(preset["remesh_res"])
+    def _clamp_steps(val: Any, fallback: int) -> int:
+        try:
+            return max(4, min(40, int(float(val)))) if val not in (None, "") else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    eff_steps_struct = _clamp_steps(steps_struct, int(preset["steps_struct"]))
+    eff_steps_shape = _clamp_steps(steps_shape, int(preset["steps_shape"]))
+    eff_steps_upsample = _clamp_steps(steps_upsample, int(preset["steps_upsample"]))
+    eff_steps_tex = _clamp_steps(steps_tex, int(preset["steps_tex"]))
+    eff_fov = _clamp_float(fov, 10.0, 90.0, 20.0)
+    try:
+        eff_tex = int(float(texture_size))
+        if eff_tex not in (1024, 2048, 4096):
+            eff_tex = 2048
+    except (TypeError, ValueError):
+        eff_tex = 2048
+    try:
+        eff_faces = max(0, min(700000, int(float(target_faces))))
+    except (TypeError, ValueError):
+        eff_faces = 100000
+
+    if seed in (None, "", -1, "-1"):
+        eff_seed = random.randint(0, 2**32 - 1)
+    else:
+        try:
+            s_int = int(seed)
+            eff_seed = random.randint(0, 2**32 - 1) if s_int < 0 else (s_int % (2**32))
+        except (TypeError, ValueError):
+            eff_seed = random.randint(0, 2**32 - 1)
+
+    wf: dict[str, Any] = {}
+    seq = 1
+
+    def add(class_type: str, inputs: dict[str, Any]) -> str:
+        nonlocal seq
+        nid = str(seq)
+        seq += 1
+        wf[nid] = {"class_type": class_type, "inputs": inputs}
+        return nid
+
+    rm_has_res = bool(nodes.get("rm_has_res")) if "rm_has_res" in nodes else (
+        use_bg_rm and nodes_info is None and _node_supports_input("RemoveBackground", "resolution", comfy_url)
+    )
+    bg_model_id = add("LoadBackgroundRemovalModel", {"bg_removal_name": birefnet_file}) if use_bg_rm else None
+
+    def _prep_view(fname: str) -> tuple[str, str]:
+        load_id = add("LoadImage", {"image": fname})
+        if not use_bg_rm or bg_model_id is None:
+            return load_id, load_id
+        rm_inp: dict[str, Any] = {"bg_removal_model": [bg_model_id, 0], "image": [load_id, 0]}
+        if rm_has_res:
+            rm_inp["resolution"] = 1024
+        rm_id = add("RemoveBackground", rm_inp)
+        cropped_id = add(
+            "ImageCropToMask",
+            {
+                "background": "#000000",
+                "grow_mask": 0,
+                "height": 1024,
+                "images": [load_id, 0],
+                "masks": [rm_id, 0],
+                "pad_factor": 1.1,
+                "width": 1024,
+            },
+        )
+        return load_id, cropped_id
+
+    clip_id = add("CLIPVisionLoader", {"clip_name": dino_file})
+    svae_id = add("VAELoader", {"vae_name": shape_vae_file})
+    unet_id = add("UNETLoader", {"unet_name": str(eng_entry["file"]), "weight_dtype": "default"})
+
+    used_views: list[str] = []
+    front_raw_id = ""
+    front_img_id = ""
+    if eng_key == "pixal3d_mv":
+        cond_in: dict[str, Any] = {"clip_vision_model": [clip_id, 0], "fov": eff_fov}
+        for slot in ("front", "left", "back", "right"):
+            fname = clean_views.get(slot)
+            if not fname:
+                continue
+            raw_id, img_id = _prep_view(fname)
+            cond_in[slot] = [img_id, 0]
+            used_views.append(slot)
+            if slot == "front":
+                front_raw_id = raw_id
+                front_img_id = img_id
+        cond_id = add("Pixal3DMultiViewConditioning", cond_in)
+    elif eng_key == "pixal3d":
+        front_raw_id, front_img_id = _prep_view(clean_views["front"])
+        used_views.append("front")
+        moge_loader = add("LoadMoGeModel", {"model_name": moge_file})
+        moge_inf = add(
+            "MoGeInference",
+            {
+                "apply_mask": True,
+                "batch_size": 4,
+                "force_projection": True,
+                "fov_x_degrees": 0,
+                "image": [front_img_id, 0],
+                "moge_model": [moge_loader, 0],
+                "refine_steps": 3,
+                "resolution_level": 9,
+            },
+        )
+        fov_id = add("MoGeGeometryToFOV", {"axis": "horizontal", "moge_geometry": [moge_inf, 0], "unit": "degrees"})
+        cond_id = add(
+            "Pixal3DConditioning",
+            {"camera_angle_x": [fov_id, 0], "clip_vision_model": [clip_id, 0], "image": [front_img_id, 0]},
+        )
+    else:
+        front_raw_id, front_img_id = _prep_view(clean_views["front"])
+        used_views.append("front")
+        cond_id = add("Trellis2Conditioning", {"clip_vision_model": [clip_id, 0], "image": [front_img_id, 0]})
+
+    # Sparse structure stage
+    cfg_struct = add("CFGOverride", {"cfg": 1, "end_percent": 1, "model": [unet_id, 0], "start_percent": 0.667})
+    res_struct = add("RescaleCFG", {"model": [cfg_struct, 0], "multiplier": 0.7})
+    ms_struct = add("ModelSamplingSD3", {"model": [res_struct, 0], "shift": 5})
+    empty_struct = add("EmptyTrellis2LatentStructure", {"batch_size": 1})
+    ks_struct = add(
+        "KSampler",
+        {
+            "cfg": 7.5,
+            "denoise": 1,
+            "latent_image": [empty_struct, 0],
+            "model": [ms_struct, 0],
+            "negative": [cond_id, 1],
+            "positive": [cond_id, 0],
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "seed": eff_seed,
+            "steps": eff_steps_struct,
+        },
+    )
+    dec_struct = add("VaeDecodeStructureTrellis2", {"resolution": eff_struct_res, "samples": [ks_struct, 0], "vae": [svae_id, 0]})
+
+    # Shape + upsample stages
+    cfg_shape = add("CFGOverride", {"cfg": 1, "end_percent": 1, "model": [unet_id, 0], "start_percent": 0.769})
+    res_shape = add("RescaleCFG", {"model": [cfg_shape, 0], "multiplier": 0.5})
+    shape_stage = add("Trellis2ShapeStage", {"negative": [cond_id, 1], "positive": [cond_id, 0], "voxel": [dec_struct, 0]})
+    ks_shape = add(
+        "KSampler",
+        {
+            "cfg": 7.5,
+            "denoise": 1,
+            "latent_image": [shape_stage, 2],
+            "model": [res_shape, 0],
+            "negative": [shape_stage, 1],
+            "positive": [shape_stage, 0],
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "seed": (eff_seed + 1) % (2**32),
+            "steps": eff_steps_shape,
+        },
+    )
+    up_stage = add(
+        "Trellis2UpsampleStage",
+        {
+            "negative": [shape_stage, 1],
+            "positive": [shape_stage, 0],
+            "shape_latent": [ks_shape, 0],
+            "target_resolution": eff_upsample,
+            "vae": [svae_id, 0],
+        },
+    )
+    ks_up = add(
+        "KSampler",
+        {
+            "cfg": 7.5,
+            "denoise": 1,
+            "latent_image": [up_stage, 2],
+            "model": [res_shape, 0],
+            "negative": [up_stage, 1],
+            "positive": [up_stage, 0],
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "seed": (eff_seed + 1) % (2**32),
+            "steps": eff_steps_upsample,
+        },
+    )
+    dec_shape = add("VaeDecodeShapeTrellis", {"samples": [ks_up, 0], "vae": [svae_id, 0]})
+
+    # Mesh post-processing (Remesh -> optional Decimate -> SmoothNormals)
+    mesh_info = add("GetMeshInfo", {"mesh": [dec_shape, 0]})
+    remesh_id = add(
+        "RemeshMesh",
+        {
+            "band": 1,
+            "drop_small_components": 0.01,
+            "fix_poles": False,
+            "mesh": [mesh_info, 0],
+            "precluster_max_verts": 20000000,
+            "project_back": 0,
+            "resolution": eff_remesh,
+            "sign_mode": "solid",
+            "sign_mode.fill": 20,
+            "sign_mode.qef": False,
+            "smooth_iters": 20,
+        },
+    )
+    cur_mesh_id = (
+        add("DecimateMesh", {"mesh": [remesh_id, 0], "placement_mode": "midpoint", "target_face_count": eff_faces})
+        if eff_faces > 0
+        else remesh_id
+    )
+    smooth_id = add("MeshSmoothNormals", {"crease_angle": 180, "mesh": [cur_mesh_id, 0]})
+
+    out_mesh_ref: list[Any] = [smooth_id, 0]
+    save_prefix = f"{T3D_OUT_SUBDIR}/{eng_key}_{tex_mode}"
+    if tex_mode == "native" and tex_vae_file:
+        tvae_id = add("VAELoader", {"vae_name": tex_vae_file})
+        tex_stage = add("Trellis2TextureStage", {"negative": [up_stage, 1], "positive": [up_stage, 0], "shape_latent": [ks_up, 0]})
+        ks_tex = add(
+            "KSampler",
+            {
+                "cfg": 1,
+                "denoise": 1,
+                "latent_image": [tex_stage, 2],
+                "model": [unet_id, 0],
+                "negative": [tex_stage, 1],
+                "positive": [tex_stage, 0],
+                "sampler_name": "euler",
+                "scheduler": "normal",
+                "seed": (eff_seed + 2) % (2**32),
+                "steps": eff_steps_tex,
+            },
+        )
+        dec_tex = add("VaeDecodeTextureTrellis", {"samples": [ks_tex, 0], "shape_subdivides": [dec_shape, 1], "vae": [tvae_id, 0]})
+        unwrap_id = add(
+            "UnwrapMesh",
+            {"mesh": [smooth_id, 0], "padding": 1, "resolution": eff_tex, "segmenter": "pec", "weld_distance": 0.0002},
+        )
+        bake_tex = add(
+            "BakeTextureFromVoxel",
+            {"mesh": [unwrap_id, 0], "reference_mesh": [dec_shape, 0], "texture_size": eff_tex, "voxel_colors": [dec_tex, 0]},
+        )
+        bake_nrm = add(
+            "BakeNormalMapFromMesh",
+            {"cage_distance": 0.05, "high_poly": [remesh_id, 0], "ignore_backfaces": True, "low_poly": [unwrap_id, 0], "resolution": min(eff_tex, 2048)},
+        )
+        bake_ao = add(
+            "BakeAmbientOcclusion",
+            {"bias": 0.01, "high_poly": [remesh_id, 0], "low_poly": [unwrap_id, 0], "max_distance": 0.71, "resolution": 1024, "samples": 64, "strength": 1},
+        )
+        apply_id = add(
+            "ApplyTextureToMesh",
+            {
+                "base_color": [bake_tex, 0],
+                "mesh": [unwrap_id, 0],
+                "metallic": [bake_tex, 1],
+                "normal_map": [bake_nrm, 0],
+                "occlusion": [bake_ao, 0],
+                "roughness": [bake_tex, 2],
+            },
+        )
+        final_smooth = add("MeshSmoothNormals", {"crease_angle": 180, "mesh": [apply_id, 0]})
+        out_mesh_ref = [final_smooth, 0]
+    elif tex_mode == "paint":
+        if "paint_view_res_opts" in nodes:
+            view_res_val = _coerce_combo_from_options(nodes["paint_view_res_opts"], 512)
+        else:
+            view_res_val = _coerce_paint_combo("view_resolution", 512, comfy_url) if nodes_info is None else 512
+        if "paint_tex_size_opts" in nodes:
+            tex_size_val = _coerce_combo_from_options(nodes["paint_tex_size_opts"], eff_tex)
+        else:
+            tex_size_val = _coerce_paint_combo("texture_size", eff_tex, comfy_url) if nodes_info is None else eff_tex
+        pl_id = add(
+            "Hunyuan3DPaintLoaderROCm",
+            {
+                "views": 6,
+                "view_resolution": view_res_val,
+                "texture_size": tex_size_val,
+                "downsample": False,
+                "target_faces": 0,
+            },
+        )
+        p_id = add(
+            "Hunyuan3DPaintROCm",
+            {
+                "paint": [pl_id, 0],
+                "mesh": [smooth_id, 0],
+                "image": [front_raw_id or front_img_id, 0],
+                "attention": "auto",
+                "keep_loaded": False,
+                "seed": eff_seed,
+                "staged": False,
+                "tile_size": 0,
+            },
+        )
+        out_mesh_ref = [p_id, 0]
+
+    if use_save_3d_adv:
+        m2f_id = add("MeshToFile3D", {"mesh": out_mesh_ref})
+        add("Save3DAdvanced", {"filename_prefix": save_prefix, "height": 1024, "model_3d": [m2f_id, 0], "viewport_state": "", "width": 1024})
+    else:
+        add("SaveGLB", {"filename_prefix": save_prefix, "mesh": out_mesh_ref})
+
+    meta: dict[str, Any] = {
+        "engine": eng_key,
+        "model": eng_key,
+        "checkpoint": str(eng_entry["file"]),
+        "precision": eng_entry.get("precision", ""),
+        "views": used_views,
+        "quality": quality,
+        "struct_res": eff_struct_res,
+        "upsample_res": eff_upsample,
+        "remesh_res": eff_remesh,
+        "steps": eff_steps_shape,
+        "steps_struct": eff_steps_struct,
+        "steps_upsample": eff_steps_upsample,
+        "steps_tex": eff_steps_tex,
+        "texture_mode": tex_mode,
+        "painted": tex_mode in ("native", "paint"),
+        "texture_size": eff_tex,
+        "target_faces": eff_faces,
+        "bg_remove": use_bg_rm,
+        "seed": eff_seed,
+        "save_prefix": save_prefix,
+    }
+    if eng_key == "pixal3d_mv":
+        meta["fov"] = eff_fov
+    return wf, meta
+
+
+def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float, expected_prefix: str = "") -> dict[str, str]:
     body = json.dumps({"prompt": workflow, "client_id": secrets.token_hex(8)}).encode("utf-8")
     req = urllib.request.Request(f"{COMFY_URL}/prompt", data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             res = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(_friendly_error(exc.read().decode("utf-8", errors="replace")[:600])) from exc
+        raise RuntimeError(_friendly_error(exc.read().decode("utf-8", errors="replace")[:800])) from exc
     except Exception as exc:
         raise RuntimeError(_friendly_error(str(exc))) from exc
+
+    node_errors = res.get("node_errors")
+    if isinstance(node_errors, dict) and node_errors:
+        raise RuntimeError(_friendly_error("节点校验失败：" + json.dumps(node_errors, ensure_ascii=False)[:700]))
 
     prompt_id = res.get("prompt_id")
     if not prompt_id:
         raise RuntimeError(_friendly_error(json.dumps(res, ensure_ascii=False)[:600]))
 
-    deadline = time.monotonic() + max(GEN_TIMEOUT, 900.0)
+    deadline = time.monotonic() + max(GEN_3D_TIMEOUT, 60.0)
     while time.monotonic() < deadline:
         time.sleep(1.0)
         try:
@@ -1969,7 +2680,12 @@ def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float) -> dict[str, s
                             "type": str(item.get("type", "output")),
                         }
         if status.get("completed"):
-            recent = [x for x in _list_3d_outputs(COMFY_DIR, limit=5) if x.get("mtime", 0) >= int(t0_wall) - 2]
+            pref = expected_prefix.strip("/").lower()
+            recent = [x for x in _list_3d_outputs(COMFY_DIR, limit=12) if x.get("mtime", 0) >= int(t0_wall) - 2]
+            if pref:
+                matched = [x for x in recent if str(x.get("name", "")).lower().startswith(pref)]
+                if matched:
+                    recent = matched
             if recent:
                 rel = recent[0]["name"]
                 sub, _, fn = rel.rpartition("/")
@@ -1986,7 +2702,7 @@ def _start_3d_job(wf: dict[str, Any], meta: dict[str, Any], t0: float, t0_wall: 
 
     def _worker() -> None:
         try:
-            glb = _submit_and_wait_3d(wf, t0_wall)
+            glb = _submit_and_wait_3d(wf, t0_wall, str(meta.get("save_prefix", "")))
             fname = glb["filename"]
             sub = glb["subfolder"].strip("/")
             rel = f"{sub}/{fname}" if sub else fname
@@ -3301,7 +4017,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.7 · 登录</title>
+<title>Latent Mini v7.0 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -3320,7 +4036,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v5.7</span></div>
+  <div class="brand">Latent Mini <span class="ver">v7.0</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -3348,12 +4064,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v5.7</title>
+<title>Latent Mini v7.0 · 3D 工坊</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif;overflow-x:hidden}
-.wrap{max-width:660px;margin:0 auto;padding:12px 12px 52px}
+.wrap{max-width:760px;margin:0 auto;padding:12px 12px 56px}
 .hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 2px 10px;flex-wrap:wrap}
 .hdr-r{display:flex;align-items:center;gap:6px}
 .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:18px}
@@ -3474,13 +4190,34 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 .edit-del{position:absolute;right:4px;top:4px;width:22px;height:22px;border-radius:99px;border:1px solid rgba(255,255,255,.22);background:rgba(11,13,18,.86);color:#fecaca;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:3;padding:0}
 .edit-plus{font-size:20px;line-height:1;color:#a5b4fc;font-weight:700}
 @media(max-width:420px){.vbtn{font-size:12px}.tr-stats{grid-template-columns:repeat(2,1fr)}.edit-grid{grid-template-columns:repeat(2,1fr)}}
+.m3d-hero{background:linear-gradient(135deg,rgba(124,140,255,.14),rgba(56,189,248,.07) 55%,rgba(19,23,34,.95));border-color:rgba(124,140,255,.32)}
+.m3d-eng-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:9px}
+@media(min-width:580px){.m3d-eng-grid{grid-template-columns:repeat(4,1fr)}}
+.m3d-eng{border:1px solid var(--line);background:var(--card2);color:var(--txt);border-radius:12px;padding:10px 9px;cursor:pointer;text-align:left;display:flex;flex-direction:column;gap:4px;min-height:74px;transition:border-color .15s,background .15s}
+.m3d-eng.active{border-color:var(--acc);background:linear-gradient(180deg,rgba(124,140,255,.22),rgba(124,140,255,.07));box-shadow:0 0 0 1px rgba(124,140,255,.28) inset}
+.m3d-eng-t{font-size:12.5px;font-weight:700;line-height:1.25}
+.m3d-eng-s{font-size:11px;color:var(--mut);display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.m3d-eng-lic{font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(255,255,255,.06);color:#cbd5f5;width:fit-content}
+.m3d-eng-lic.mit{background:rgba(34,197,94,.16);color:#bbf7d0}
+.m3d-eng-lic.nc{background:rgba(245,158,11,.16);color:#fde68a}
+.m3d-viewer-box{position:relative;width:100%;height:340px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:radial-gradient(circle at 50% 35%,#1e2638 0%,#0b0e15 72%);margin-bottom:9px}
+@media(min-width:600px){.m3d-viewer-box{height:400px}}
+.m3d-viewer-box model-viewer{width:100%;height:100%;display:block;background:transparent;--poster-color:transparent}
+.m3d-viewer-fallback{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:18px;text-align:center;color:var(--mut);font-size:13px}
+.m3d-viewer-ctrl{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px}
+.m3d-tex-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:8px}
+.m3d-tex-seg button{min-height:42px;border-radius:10px;border:1px solid var(--line);background:var(--card2);color:var(--mut);font-weight:600;font-size:12.5px;cursor:pointer;padding:4px 6px}
+.m3d-tex-seg button.active{border-color:var(--acc);background:rgba(124,140,255,.22);color:#fff}
+.m3d-single-grid{display:grid;grid-template-columns:1fr;gap:8px;margin-top:9px;max-width:220px}
+.m3d-single-grid .edit-slot{aspect-ratio:1/1}
+.m3d-row-btn{min-height:34px;padding:0 10px;font-size:12px}
 
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.4</span></div>
+    <div class="brand">Latent Mini <span class="ver">v7.0</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -3489,8 +4226,8 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
   <div class="nopass __NOPASS_CLS__" id="nopassHint">当前未设密码（启动加 MINI_PASS=你的密码）</div>
 
   <div class="view-switch">
-    <button class="vbtn active" id="vbtnGen" type="button">🎨 生图</button>
-    <button class="vbtn" id="vbtn3d" type="button">🧊 3D</button>
+    <button class="vbtn active" id="vbtn3d" type="button">🧊 3D 工坊</button>
+    <button class="vbtn" id="vbtnGen" type="button">🎨 生图</button>
     <button class="vbtn" id="vbtnLora" type="button">🧩 LoRA</button>
     <button class="vbtn" id="vbtnTrain" type="button">🧪 训LoRA</button>
   </div>
@@ -3773,7 +4510,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
         <input type="text" id="trOutName" placeholder="例如 my_moss_style">
       </div>
       <label class="chk-row"><input type="checkbox" id="trOverwrite"> 允许覆盖同名 .safetensors 文件</label>
-      <label class="chk-row"><input type="checkbox" id="trTunableOp" checked> ⚡ AMD 矩阵调优 (TunableOp，首轮预热慢~1分钟)</label>
+      <label class="chk-row"><input type="checkbox" id="trTunableOp"> ⚡ AMD 矩阵调优 (TunableOp，gfx1100 上首步可能极慢，默认关)</label>
       <div class="seg" style="margin-top:10px">
         <button type="button" id="trParamAuto" class="active">默认推荐</button>
         <button type="button" id="trParamManual">手动调参</button>
@@ -3823,19 +4560,42 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
     </section>
   </div>
 
-  <div id="view3d" class="hidden">
+  <div id="view3d">
     <div class="msg" id="m3dMsg"></div>
-    <section class="card">
-      <div class="lbl">🧊 三视图转 3D 白模 (.glb) <button class="btn-sm" id="m3dRefreshBtn" type="button" style="min-height:30px;padding:0 10px;font-size:12px">刷新</button></div>
-      <div style="font-size:12px;color:var(--mut)">原生 <b>Hunyuan3D-2mv</b>（免插件、零 CUDA 依赖），专门吃<b>白底正面 / 侧面 / 背面</b>，直接出 <b>.glb</b> 拖进 <b>Godot / Blender</b>！</div>
+    <section class="card m3d-hero">
+      <div class="lbl">🧊 3D 建模工坊 <span class="sub" id="m3dComfyVer">检测版本中...</span> <button class="btn-sm" id="m3dRefreshBtn" type="button" style="min-height:30px;padding:0 10px;font-size:12px">刷新状态</button></div>
+      <div style="font-size:12px;color:#cfd7ec">48GB 满血 BF16 管线：<b>Pixal3D 多视图 / 单图</b> · <b>TRELLIS.2 (MIT 可商用)</b> · <b>Hunyuan3D-2.1 Paint 重上色</b>，直出 <b>.glb</b> 进 Godot / Blender！</div>
+      <div class="m3d-eng-grid" id="m3dEngGrid">
+        <button type="button" class="m3d-eng active" data-eng="pixal3d_mv">
+          <span class="m3d-eng-t">👑 Pixal3D 多图</span>
+          <span class="m3d-eng-s"><span class="dot" id="m3dDotP3dMv"></span><span id="m3dStP3dMv">检测中</span></span>
+          <span class="m3d-eng-lic nc">非商用 · 角色首选</span>
+        </button>
+        <button type="button" class="m3d-eng" data-eng="pixal3d">
+          <span class="m3d-eng-t">🎯 Pixal3D 单图</span>
+          <span class="m3d-eng-s"><span class="dot" id="m3dDotP3d"></span><span id="m3dStP3d">检测中</span></span>
+          <span class="m3d-eng-lic nc">非商用 · 像素对齐</span>
+        </button>
+        <button type="button" class="m3d-eng" data-eng="trellis2">
+          <span class="m3d-eng-t">💎 TRELLIS.2</span>
+          <span class="m3d-eng-s"><span class="dot" id="m3dDotTr2"></span><span id="m3dStTr2">检测中</span></span>
+          <span class="m3d-eng-lic mit">MIT 可商用</span>
+        </button>
+        <button type="button" class="m3d-eng" data-eng="hy3d_mv">
+          <span class="m3d-eng-t">🧩 Hy3D-2mv</span>
+          <span class="m3d-eng-s"><span class="dot" id="m3dDotHy3d"></span><span id="m3dStHy3d">检测中</span></span>
+          <span class="m3d-eng-lic">旧版兜底</span>
+        </button>
+      </div>
       <div class="badges">
-        <span class="badge" id="m3dBdgModel"><span class="dot" id="m3dDotModel"></span><span id="m3dTxtModel">检测中...</span></span>
-        <span class="badge" id="m3dBdgNode"><span class="dot" id="m3dDotNode"></span><span id="m3dTxtNode">节点检测中</span></span>
-        <span class="badge" id="m3dBdgPaint"><span class="dot" id="m3dDotPaint"></span><span id="m3dTxtPaint">上色节点检测中</span></span>
+        <span class="badge" id="m3dBdgShared"><span class="dot" id="m3dDotShared"></span><span id="m3dTxtShared">共享VAE/DINOv3 检测中</span></span>
+        <span class="badge" id="m3dBdgBg"><span class="dot" id="m3dDotBg"></span><span id="m3dTxtBg">BiRefNet 抠图检测中</span></span>
+        <span class="badge" id="m3dBdgPaint"><span class="dot" id="m3dDotPaint"></span><span id="m3dTxtPaint">Paint 重上色检测中</span></span>
         <span class="badge" id="m3dDiskBdg">可用 --</span>
       </div>
+      <div class="tip soft show" id="m3dEngHint" style="margin-top:8px">👑 <b>Pixal3D 多视图</b>：上传前/侧/背/右视角或三视图长图，正背面一致性最强（学术/非商用许可，正式商用请切 <b>TRELLIS.2</b>）。</div>
       <div id="m3dDlWrap" class="hidden" style="margin-top:9px">
-        <button class="btn-sm pri" id="m3dDlBtn" type="button" style="width:100%;min-height:44px">⬇️ 一键下载 3D 多视图模型 (4.93 GB)</button>
+        <button class="btn-sm pri" id="m3dDlBtn" type="button" style="width:100%;min-height:44px">⬇️ 一键下载 Hunyuan3D-2mv 兜底模型 (4.93 GB)</button>
         <div id="m3dDlProgWrap" class="hidden" style="margin-top:7px">
           <div class="prog"><div class="prog-bar" id="m3dDlBar"></div></div>
           <div style="font-size:11px;color:var(--mut);margin-top:4px" id="m3dDlTxt">准备下载...</div>
@@ -3843,75 +4603,105 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
       </div>
     </section>
 
-    <section class="card">
-      <div class="lbl">✂️ 懒人一键切图 <span class="sub">适合一整张白底三视图</span></div>
+    <section class="card" id="m3dSheetCard">
+      <div class="lbl">✂️ 懒人一键切图 <span class="sub">适合一整张白底三视图长图</span></div>
       <label class="file-btn" style="width:100%;justify-content:center;min-height:46px">📷 选一张三视图长图（自动切三瓣并补成白底正方形）<input type="file" id="m3dSheetInput" accept="image/*"></label>
       <div class="actions" style="margin-top:8px">
         <button class="btn-sm" id="m3dSwapLB" type="button" style="flex:1">🔄 交换 侧↔背</button>
         <button class="btn-sm" id="m3dSwapFB" type="button" style="flex:1">↔️ 交换 正↔背</button>
         <button class="btn-sm" id="m3dClearAll" type="button">清空</button>
       </div>
-      <div class="tip soft show" style="margin-top:8px">💡 自动按左 / 中 / 右三等分切开，并补成 <b>1024×1024 纯白正方形</b>防止变形。顺序不对就点上面「交换」按钮～</div>
+      <div class="tip soft show" style="margin-top:8px">💡 自动按左 / 中 / 右三等分切开并补成 <b>1024×1024</b> 正方形；顺序不对点「交换」即可～</div>
     </section>
 
     <section class="card">
-      <div class="lbl">多视角参考图 <span class="sub" id="m3dSlotSub">至少传「正面」</span></div>
+      <div class="lbl"><span id="m3dSlotsTitle">多视角参考图</span> <span class="sub" id="m3dSlotSub">至少传「正面」</span></div>
       <div class="edit-grid" id="m3dGrid"></div>
+      <label class="chk-row" id="m3dBgRow" style="margin-top:10px"><input type="checkbox" id="m3dBgRemove" checked> ✂️ 自动抠图去背景 (BiRefNet)</label>
+      <div style="font-size:11px;color:var(--mut);margin:3px 0 0 26px" id="m3dBgHint">白底/杂乱背景建议开；若多视图侧面被单独放大导致比例失调，关掉它改用统一白底图即可～</div>
     </section>
 
-    <section class="card">
-      <div class="lbl">建模质量 <span class="mode-pill on" id="m3dPresetBdg">标准清晰 · 25步 · 256 · CFG 7.5</span></div>
+    <section class="card" id="m3dQualityCard">
+      <div class="lbl">建模质量 <span class="mode-pill on" id="m3dPresetBdg">精细建模 · 32³ / 1536 / 768</span></div>
       <div class="pills" id="m3dPresetPills" style="margin-top:0">
-        <button class="pill" type="button" data-q="fast">⚡ 快速草稿 (15步)</button>
-        <button class="pill active" type="button" data-q="std">💎 标准清晰 (25步)</button>
-        <button class="pill" type="button" data-q="hq">🔥 精细建模 (30步)</button>
-        <button class="pill" type="button" data-q="ultra">👑 超精测试 (40步·512)</button>
+        <button class="pill" type="button" data-q="fast">⚡ 快速草稿</button>
+        <button class="pill" type="button" data-q="std">💎 标准清晰</button>
+        <button class="pill active" type="button" data-q="hq">🔥 精细建模</button>
+        <button class="pill" type="button" data-q="ultra">👑 48GB 满血</button>
+      </div>
+      <div id="m3dTexModeWrap" style="margin-top:11px">
+        <div class="lbl" style="margin-bottom:4px">材质与贴图模式 <span class="sub">二次元平涂推荐试 Paint</span></div>
+        <div class="m3d-tex-seg" id="m3dTexSeg">
+          <button type="button" class="active" data-tm="native">✨ 原生 PBR 贴图</button>
+          <button type="button" data-tm="paint">🎨 Hy3D 重上色</button>
+          <button type="button" data-tm="mesh">🧊 仅白模</button>
+        </div>
+        <div class="tip soft show" id="m3dTexHint" style="margin-top:7px">✨ <b>原生 PBR</b>：直接烘焙 Base Color / Metallic / Roughness / Normal / AO 全套贴图。</div>
+      </div>
+      <div class="grid2" style="margin-top:10px" id="m3dOutCtrlRow">
+        <div class="field" style="margin-top:0" id="m3dTexSizeWrap"><label>贴图分辨率</label><select id="m3dTexSize"><option value="1024">1024 (轻量)</option><option value="2048" selected>2048 (推荐·不缩放)</option><option value="4096">4096 (超清)</option></select></div>
+        <div class="field" style="margin-top:0" id="m3dFacesWrap"><label>目标面数 (Decimate)</label><select id="m3dFaces"><option value="40000">40000 (游戏轻量)</option><option value="100000" selected>100000 (推荐精模)</option><option value="150000">150000 (二次元精模)</option><option value="200000">200000 (超高面)</option><option value="0">0 (不减面·较慢)</option></select></div>
+      </div>
+      <div id="m3dLegacyPaintWrap" class="hidden" style="margin-top:10px">
+        <div class="accel-hd">
+          <div>
+            <div style="font-weight:700;font-size:14px">🎨 Hy3D-2.1 Paint 自动上色</div>
+            <div style="font-size:12px;color:var(--mut)" id="m3dPaintHint">开启后直接输出带颜色的 .glb 模型</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="m3dPaintToggle"><span class="slider"></span></label>
+        </div>
       </div>
       <details style="margin-top:10px"><summary>高级参数</summary>
-        <div class="grid2" style="margin-top:6px">
-          <div class="field" style="margin-top:0"><label>采样步数 (4~60)</label><input type="number" id="m3dSteps" min="4" max="60" step="1" value="25"></div>
-          <div class="field" style="margin-top:0"><label>几何精度 (Octree)</label><select id="m3dOctree"><option value="192">192 (草稿)</option><option value="256" selected>256 (标准)</option><option value="320">320 (精细)</option><option value="384">384 (稳妥高精)</option><option value="512">512 (拉满·较慢)</option></select></div>
+        <div id="m3dT3dAdv">
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>结构分辨率 (Structure)</label><select id="m3dStructRes"><option value="32" selected>32 (稳妥·官方默认)</option><option value="64">64 (实验·部分版本 Upsample 有溢出风险)</option></select></div>
+            <div class="field" style="margin-top:0"><label>上采样体素 (Upsample)</label><select id="m3dUpsampleRes"><option value="1024">1024 (快)</option><option value="1536" selected>1536 (官方高精)</option></select></div>
+          </div>
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>重构分辨率 (Remesh)</label><select id="m3dRemeshRes"><option value="384">384 (保留薄件快)</option><option value="512">512 (均衡)</option><option value="768" selected>768 (超精细)</option></select></div>
+            <div class="field" style="margin-top:0"><label>多视图 FOV (°)</label><input type="number" id="m3dFov" min="10" max="90" step="1" value="20"></div>
+          </div>
         </div>
-        <div class="grid2" style="margin-top:6px">
-          <div class="field" style="margin-top:0"><label>CFG (建议 5~7.5)</label><input type="number" id="m3dCfg" min="1" max="15" step="0.5" value="7.5"></div>
-          <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dSeed" value="-1"></div>
+        <div id="m3dHy3dAdv" class="hidden">
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>采样步数 (4~60)</label><input type="number" id="m3dSteps" min="4" max="60" step="1" value="25"></div>
+            <div class="field" style="margin-top:0"><label>几何精度 (Octree)</label><select id="m3dOctree"><option value="192">192 (草稿)</option><option value="256" selected>256 (标准)</option><option value="320">320 (精细)</option><option value="384">384 (稳妥高精)</option><option value="512">512 (拉满·较慢)</option></select></div>
+          </div>
+          <div class="field" style="margin-top:6px"><label>CFG (建议 5~7.5)</label><input type="number" id="m3dCfg" min="1" max="15" step="0.5" value="7.5"></div>
         </div>
+        <div class="field" style="margin-top:6px"><label>Seed (-1 随机)</label><input type="number" id="m3dSeed" value="-1"></div>
       </details>
     </section>
 
-    <section class="card" id="m3dPaintCard">
-      <div class="accel-hd">
-        <div>
-          <div style="font-weight:700;font-size:14px">🎨 自动上色（PBR 贴图）</div>
-          <div style="font-size:12px;color:var(--mut)" id="m3dPaintHint">开启后直接输出带颜色的 .glb 模型</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="m3dPaintToggle"><span class="slider"></span></label>
-      </div>
-      <div id="m3dPaintControls" class="accel-off" style="margin-top:10px">
-        <div class="grid2">
-          <div class="field" style="margin-top:0"><label>贴图分辨率</label><select id="m3dTexSize"><option value="1024">1024 (轻量)</option><option value="2048" selected>2048 (推荐·不缩放)</option><option value="4096">4096 (超清)</option></select></div>
-          <div class="field" style="margin-top:0"><label>减面目标面数</label><select id="m3dFaces"><option value="20000">20000 (轻量)</option><option value="40000" selected>40000 (游戏推荐)</option><option value="80000">80000 (精细)</option><option value="150000">150000 (二次元精模)</option><option value="200000">200000 (超高面)</option><option value="0">0 (不减面·UV较慢)</option></select></div>
-        </div>
-        <div class="tip soft show" style="margin-top:8px">💡 已关闭贴图降采样（<code>downsample=false</code>），选 2048 导出的就是满血 2048！<br>⚠️ 首次开启会自动下载 <b>~9 GB</b> 上色模型；<b>512 精度 + 0 不减面</b> 展 UV 会明显更慢，二次元测试建议先试 <b>150000 面</b>～</div>
-      </div>
-    </section>
-
-    <button class="gen-btn" id="m3dGenBtn" type="button">🧊 生成 3D 白模 (.glb)</button>
+    <button class="gen-btn" id="m3dGenBtn" type="button">👑 生成 Pixal3D 多视图 3D (.glb)</button>
 
     <section class="card hidden" id="m3dResCard">
-      <div class="lbl">✅ 3D 模型生成完成 <span class="badge ok" id="m3dResSize">--</span></div>
-      <div id="m3dResName" style="font-size:13px;font-weight:600;word-break:break-all;margin-bottom:8px"></div>
-      <div class="meta" id="m3dResMeta" style="margin-bottom:10px"></div>
-      <a class="btn-sm pri" id="m3dResDl" download style="width:100%;min-height:46px;font-size:15px">⬇️ 下载 .glb 3D 模型</a>
-      <div class="tip soft show" style="margin-top:9px">
-        🎮 <b>进 Godot</b>：把 <code>.glb</code> 拖进项目文件夹，材质套上三渲二 Shader 就出二次元味了！<br>
-        🦴 <b>主角绑骨骼</b>：想让角色跑起来，把 <code>.glb</code> 传到 <b>mixamo.com</b> 一键自动绑骨，再导回 Godot/Blender～
+      <div class="lbl"><span id="m3dResTitle">👁️ 3D 交互预览</span> <span class="badge ok" id="m3dResSize">--</span></div>
+      <div id="m3dResName" style="font-size:13px;font-weight:600;word-break:break-all;margin-bottom:6px"></div>
+      <div class="meta" id="m3dResMeta" style="margin-bottom:9px"></div>
+      <div class="m3d-viewer-box" id="m3dViewerBox">
+        <div class="m3d-viewer-fallback" id="m3dViewerFallback">
+          <div id="m3dViewerMsg">点击任意模型的「预览」或生成完成后将在这里实时加载 3D 视图</div>
+          <div class="actions" style="justify-content:center;margin-top:4px">
+            <a class="btn-sm" href="https://3dviewer.net" target="_blank" rel="noopener">🌐 打开 3dviewer.net</a>
+            <a class="btn-sm" href="https://modelviewer.dev/editor/" target="_blank" rel="noopener">🧰 打开 modelviewer.dev</a>
+          </div>
+        </div>
+      </div>
+      <div class="m3d-viewer-ctrl">
+        <button class="btn-sm" id="m3dAutoRotBtn" type="button">🔄 自动旋转: 开</button>
+        <button class="btn-sm" id="m3dResetCamBtn" type="button">↺ 重置视角</button>
+        <a class="btn-sm" href="https://3dviewer.net" target="_blank" rel="noopener">🌐 3dviewer.net</a>
+        <a class="btn-sm pri" id="m3dResDl" download style="flex:1;min-height:38px">⬇️ 下载 .glb</a>
+      </div>
+      <div class="tip soft show" style="margin-top:4px">
+        👆 单指拖拽旋转，双指捏合缩放；下载的 <code>.glb</code> 可直接拖进 <b>Godot / Blender</b>（人形角色可去 <b>mixamo.com</b> 一键绑骨）。
       </div>
     </section>
 
     <section class="card">
       <div class="lbl">最近生成的 3D 模型 <span class="sub" id="m3dListCount">0</span></div>
-      <div id="m3dListBox"><div class="empty">还没有 3D 模型，传三视图试试看～</div></div>
+      <div id="m3dListBox"><div class="empty">还没有 3D 模型，传图开始建模吧～</div></div>
     </section>
   </div>
 </div>
@@ -3959,10 +4749,12 @@ const state = {
     raw: { ...KREA2_PRESETS.raw, negative: "" }
   },
   refB64: null, refOutput: null, mossEditRefs: [null, null, null, null], mossEditFast: false, mossEditDlTimer: null, lastFile: null, modalFile: null, timer: null,
-  m3dViews: { front: null, left: null, back: null, right: null }, m3dQuality: "std", m3dDlTimer: null, m3dTimer: null,
+  m3dViews: { front: null, left: null, back: null, right: null }, m3dEngine: "pixal3d_mv", m3dTexMode: "native", m3dQuality: "hq", m3dHy3dQuality: "std",
+  m3dStack: null, m3dAutoRot: true, m3dViewerLocal: false, m3dViewerPromise: null, m3dPreviewSeq: 0, m3dLastGridEng: "", m3dCurrentUrl: "", m3dDlTimer: null, m3dTimer: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
   trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
   trPollTimer: null, trDelJobConfirm: false, trDelJobTimer: null, trLastExported: "",
+  defaultView: /*__DEFAULT_VIEW__*/"3d",
   authEnabled: /*__AUTH_ENABLED__*/false
 };
 const fmt = v => Number(v).toFixed(2);
@@ -5333,6 +6125,18 @@ const M3D_PRESETS = {
   hq: { label: "精细建模", steps: 30, octree: 320, res: 4096, cfg: 7.5 },
   ultra: { label: "超精测试", steps: 40, octree: 512, res: 4096, cfg: 5.5 }
 };
+const T3D_PRESETS = {
+  fast: { label: "快速草稿", struct_res: "32", upsample_res: 1024, remesh_res: 384, steps_struct: 8, steps_shape: 12, steps_upsample: 8, steps_tex: 8 },
+  std: { label: "标准清晰", struct_res: "32", upsample_res: 1024, remesh_res: 512, steps_struct: 12, steps_shape: 16, steps_upsample: 12, steps_tex: 12 },
+  hq: { label: "精细建模", struct_res: "32", upsample_res: 1536, remesh_res: 768, steps_struct: 12, steps_shape: 20, steps_upsample: 12, steps_tex: 12 },
+  ultra: { label: "48GB 满血", struct_res: "32", upsample_res: 1536, remesh_res: 768, steps_struct: 16, steps_shape: 24, steps_upsample: 16, steps_tex: 16 }
+};
+const M3D_ENG_META = {
+  pixal3d_mv: { title: "Pixal3D 多视图", icon: "👑", multiview: true, hint: "👑 Pixal3D 多视图：上传前/侧/背/右视角或三视图长图，正背面一致性最强（学术/非商用许可，正式商用请切 TRELLIS.2）。" },
+  pixal3d: { title: "Pixal3D 单图", icon: "🎯", multiview: false, hint: "🎯 Pixal3D 单图：MoGe-2 自动估计视角 + 像素对齐重建，正面还原度极高（学术/非商用许可）。" },
+  trellis2: { title: "TRELLIS.2", icon: "💎", multiview: false, hint: "💎 TRELLIS.2 (MIT)：微软开源 4B 原生 3D + O-Voxel PBR 材质，MIT 可商用，游戏资产首选！" },
+  hy3d_mv: { title: "Hy3D-2mv 白模", icon: "🧩", multiview: true, hint: "🧩 Hunyuan3D-2mv（旧版兜底）：独立白模管线，可配 Hy3D-2.1 Paint 重上色；复杂二次元造型建议优先用 Pixal3D / TRELLIS.2。" }
+};
 const show3dMsg = (txt, kind = "err") => { const el = $("m3dMsg"); if (!el) return; el.className = txt ? "msg " + kind : "msg"; el.textContent = txt; };
 function stop3dDlPoll() { if (state.m3dDlTimer) { clearInterval(state.m3dDlTimer); state.m3dDlTimer = null; } }
 function drawPadWhiteSquare(imgEl, sx, sy, sw, sh, outSize = 1024) {
@@ -5362,17 +6166,109 @@ function loadImageFromFile(file) {
     rd.readAsDataURL(file);
   });
 }
+function loadModelViewerScript() {
+  if (window.customElements && window.customElements.get("model-viewer")) return Promise.resolve(true);
+  if (state.m3dViewerPromise) return state.m3dViewerPromise;
+  const sources = [];
+  if (state.m3dViewerLocal) sources.push("/static/model-viewer.min.js");
+  sources.push("https://cdn.jsdelivr.net/npm/@google/model-viewer@4.4.0/dist/model-viewer.min.js");
+  const p = (async () => {
+    for (const src of sources) {
+      try {
+        await new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.type = "module";
+          s.src = src;
+          const timer = setTimeout(() => { s.remove(); reject(new Error("timeout")); }, 10000);
+          s.onload = () => { clearTimeout(timer); resolve(); };
+          s.onerror = () => { clearTimeout(timer); s.remove(); reject(new Error("load error")); };
+          document.head.appendChild(s);
+        });
+        await new Promise(r => setTimeout(r, 80));
+        if (window.customElements && window.customElements.get("model-viewer")) return true;
+      } catch (_) {}
+    }
+    state.m3dViewerPromise = null;
+    return false;
+  })();
+  state.m3dViewerPromise = p;
+  return p;
+}
+async function open3dPreview(item) {
+  if (!item || !item.url) return;
+  const seq = (state.m3dPreviewSeq = (state.m3dPreviewSeq || 0) + 1);
+  const card = $("m3dResCard");
+  card.classList.remove("hidden");
+  $("m3dResTitle").textContent = "👁️ 3D 交互预览";
+  $("m3dResSize").textContent = fmtSize(item.size || 0);
+  $("m3dResName").textContent = item.filename || item.name || "model.glb";
+  $("m3dResDl").href = item.url;
+  $("m3dResDl").download = item.filename || "model.glb";
+  state.m3dCurrentUrl = item.url + (item.url.includes("?") ? "&inline=1" : "?inline=1");
+  const meta = $("m3dResMeta");
+  meta.innerHTML = "";
+  const tags = item.tags || [];
+  tags.forEach(t => { const s = document.createElement("span"); s.textContent = t; meta.appendChild(s); });
+  const box = $("m3dViewerBox"), fb = $("m3dViewerFallback"), msg = $("m3dViewerMsg");
+  box.querySelectorAll("model-viewer").forEach(el => el.remove());
+  fb.classList.remove("hidden");
+  msg.textContent = "正在加载内置 3D 预览引擎...";
+  const ok = await loadModelViewerScript();
+  if (seq !== state.m3dPreviewSeq) return;
+  if (!ok) {
+    msg.textContent = "当前网络无法加载内置 3D 预览引擎，可直接点下方「下载 .glb」或拖进 3dviewer.net 预览～";
+    return;
+  }
+  box.querySelectorAll("model-viewer").forEach(el => el.remove());
+  const mv = document.createElement("model-viewer");
+  mv.setAttribute("src", state.m3dCurrentUrl);
+  mv.setAttribute("camera-controls", "");
+  mv.setAttribute("touch-action", "pan-y");
+  mv.setAttribute("shadow-intensity", "0.9");
+  mv.setAttribute("exposure", "1.05");
+  mv.setAttribute("environment-image", "neutral");
+  if (state.m3dAutoRot) mv.setAttribute("auto-rotate", "");
+  mv.style.width = "100%";
+  mv.style.height = "100%";
+  mv.addEventListener("load", () => { if (seq === state.m3dPreviewSeq) fb.classList.add("hidden"); });
+  mv.addEventListener("error", () => {
+    if (seq !== state.m3dPreviewSeq) return;
+    mv.remove();
+    fb.classList.remove("hidden");
+    msg.textContent = "模型在浏览器内渲染失败（可能是面数太大或 WebGL 限制），请点下方「下载 .glb」用 Blender/Godot 或 3dviewer.net 查看～";
+  });
+  box.appendChild(mv);
+  msg.textContent = "正在拉取并解析 .glb 模型（大文件请稍候几秒）...";
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+$("m3dAutoRotBtn").onclick = () => {
+  state.m3dAutoRot = !state.m3dAutoRot;
+  $("m3dAutoRotBtn").textContent = "🔄 自动旋转: " + (state.m3dAutoRot ? "开" : "关");
+  const mv = $("m3dViewerBox").querySelector("model-viewer");
+  if (mv) { if (state.m3dAutoRot) mv.setAttribute("auto-rotate", ""); else mv.removeAttribute("auto-rotate"); }
+};
+$("m3dResetCamBtn").onclick = () => {
+  const mv = $("m3dViewerBox").querySelector("model-viewer");
+  if (mv && typeof mv.resetTurntableRotation === "function") {
+    mv.cameraOrbit = "auto auto auto";
+    mv.cameraTarget = "auto auto auto";
+    mv.resetTurntableRotation();
+  }
+};
 function renderM3dGrid() {
   const grid = $("m3dGrid"); if (!grid) return;
+  const engMeta = M3D_ENG_META[state.m3dEngine] || M3D_ENG_META.pixal3d_mv;
+  const slots = engMeta.multiview ? M3D_SLOTS : [M3D_SLOTS[0]];
+  grid.className = engMeta.multiview ? "edit-grid" : "m3d-single-grid";
   grid.innerHTML = "";
   let cnt = 0;
-  for (const s of M3D_SLOTS) {
+  for (const s of slots) {
     const dataUrl = state.m3dViews[s.key];
     if (dataUrl) cnt += 1;
     const slot = document.createElement("div");
     slot.className = "edit-slot" + (dataUrl ? " filled" : "");
     const tag = document.createElement("span");
-    tag.className = "edit-tag"; tag.textContent = s.label;
+    tag.className = "edit-tag"; tag.textContent = engMeta.multiview ? s.label : "参考图";
     slot.appendChild(tag);
     if (dataUrl) {
       const im = document.createElement("img");
@@ -5403,7 +6299,11 @@ function renderM3dGrid() {
     grid.appendChild(slot);
   }
   const sub = $("m3dSlotSub");
-  if (sub) sub.textContent = state.m3dViews.front ? ("已传 " + cnt + " 个视角") : "至少传「正面」";
+  if (sub) {
+    sub.textContent = engMeta.multiview
+      ? (state.m3dViews.front ? ("已传 " + cnt + " 个视角") : "至少传「正面」")
+      : (state.m3dViews.front ? "已就绪" : "上传 1 张清晰主体图");
+  }
 }
 function render3dList(files) {
   const box = $("m3dListBox"), cnt = $("m3dListCount");
@@ -5411,7 +6311,7 @@ function render3dList(files) {
   if (cnt) cnt.textContent = list.length + " 个";
   if (!box) return;
   if (!list.length) {
-    box.innerHTML = '<div class="empty">还没有 3D 模型，传三视图试试看～</div>';
+    box.innerHTML = '<div class="empty">还没有 3D 模型，传图开始建模吧～</div>';
     return;
   }
   box.innerHTML = "";
@@ -5425,8 +6325,10 @@ function render3dList(files) {
     sub.appendChild(s1); sub.appendChild(s2);
     info.appendChild(nm); info.appendChild(sub);
     const acts = document.createElement("div"); acts.className = "lora-acts";
-    const dl = document.createElement("a"); dl.className = "btn-sm pri"; dl.href = it.url; dl.download = it.filename; dl.textContent = "⬇️ 下载";
-    acts.appendChild(dl);
+    const pv = document.createElement("button"); pv.type = "button"; pv.className = "btn-sm m3d-row-btn"; pv.textContent = "👁️ 预览";
+    pv.onclick = () => open3dPreview({ url: it.url, filename: it.filename, size: it.size, tags: [fmtSize(it.size)] });
+    const dl = document.createElement("a"); dl.className = "btn-sm pri m3d-row-btn"; dl.href = it.url; dl.download = it.filename; dl.textContent = "⬇️ 下载";
+    acts.appendChild(pv); acts.appendChild(dl);
     row.appendChild(info); row.appendChild(acts);
     box.appendChild(row);
   });
@@ -5434,6 +6336,7 @@ function render3dList(files) {
 function update3dTaskUI(tasks) {
   const active = (tasks || []).find(t => t.status === "downloading");
   const wrap = $("m3dDlProgWrap"), bar = $("m3dDlBar"), txt = $("m3dDlTxt"), btn = $("m3dDlBtn");
+  if (!wrap || !btn) return;
   if (!active) {
     const errTask = (tasks || [])[0];
     if (errTask && errTask.status === "error" && errTask.error) {
@@ -5441,7 +6344,7 @@ function update3dTaskUI(tasks) {
       txt.textContent = "下载失败：" + errTask.error;
     }
     btn.disabled = false;
-    btn.textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)";
+    btn.textContent = "⬇️ 一键下载 Hunyuan3D-2mv 兜底模型 (4.93 GB)";
     stop3dDlPoll();
     return;
   }
@@ -5450,45 +6353,144 @@ function update3dTaskUI(tasks) {
   const pct = active.total > 0 ? Math.min(100, Math.round((active.downloaded / active.total) * 100)) : 5;
   bar.style.width = pct + "%";
   txt.textContent = "下载中 " + pct + "% · " + fmtSize(active.downloaded) + (active.total > 0 ? " / " + fmtSize(active.total) : "") + (active.speed_mbps ? " · " + Number(active.speed_mbps).toFixed(1) + " MB/s" : "");
-  if (!state.m3dDlTimer) {
-    state.m3dDlTimer = setInterval(() => load3dList(true), 1200);
+  if (!state.m3dDlTimer) state.m3dDlTimer = setInterval(() => load3dList(true), 1200);
+}
+function syncM3dEngineUI(skipGridIfSame = false) {
+  const eng = state.m3dEngine;
+  const meta = M3D_ENG_META[eng] || M3D_ENG_META.pixal3d_mv;
+  const isLegacy = eng === "hy3d_mv";
+  document.querySelectorAll("#m3dEngGrid .m3d-eng").forEach(b => b.classList.toggle("active", b.dataset.eng === eng));
+  $("m3dSheetCard").classList.toggle("hidden", !meta.multiview);
+  $("m3dSlotsTitle").textContent = meta.multiview ? "多视角参考图" : "单图参考";
+  $("m3dBgRow").classList.toggle("hidden", isLegacy);
+  if ($("m3dBgHint")) $("m3dBgHint").classList.toggle("hidden", isLegacy);
+  $("m3dTexModeWrap").classList.toggle("hidden", isLegacy);
+  $("m3dLegacyPaintWrap").classList.toggle("hidden", !isLegacy);
+  $("m3dT3dAdv").classList.toggle("hidden", isLegacy);
+  $("m3dHy3dAdv").classList.toggle("hidden", !isLegacy);
+  const activeQ = isLegacy ? state.m3dHy3dQuality : state.m3dQuality;
+  document.querySelectorAll("#m3dPresetPills .pill").forEach(x => x.classList.toggle("active", x.dataset.q === activeQ));
+  const stackEng = (state.m3dStack && state.m3dStack.engines && state.m3dStack.engines[eng]) || null;
+  const hintEl = $("m3dEngHint");
+  hintEl.textContent = "";
+  hintEl.appendChild(document.createTextNode(meta.hint));
+  if (stackEng && stackEng.missing && stackEng.missing.length) {
+    hintEl.appendChild(document.createElement("br"));
+    hintEl.appendChild(document.createTextNode("⚠️ 当前缺少："));
+    const b = document.createElement("b");
+    b.textContent = stackEng.missing.join("、");
+    hintEl.appendChild(b);
+  } else if (stackEng && stackEng.precision) {
+    hintEl.appendChild(document.createTextNode(" · 当前权重："));
+    const b = document.createElement("b");
+    b.textContent = String(stackEng.precision).toUpperCase();
+    hintEl.appendChild(b);
   }
+  const hyReady = !(state.m3dStack && state.m3dStack.engines && state.m3dStack.engines.hy3d_mv) ? false : !!state.m3dStack.engines.hy3d_mv.ready;
+  $("m3dDlWrap").classList.toggle("hidden", !(isLegacy && !hyReady));
+  if (!skipGridIfSame || state.m3dLastGridEng !== eng) {
+    state.m3dLastGridEng = eng;
+    renderM3dGrid();
+  }
+  syncM3dTexUI();
+  syncM3dPresetBadge();
+}
+function syncM3dTexUI() {
+  const eng = state.m3dEngine;
+  const isLegacy = eng === "hy3d_mv";
+  const btn = $("m3dGenBtn");
+  const texWrap = $("m3dTexSizeWrap");
+  const facesWrap = $("m3dFacesWrap");
+  if (isLegacy) {
+    const on = !!($("m3dPaintToggle") && $("m3dPaintToggle").checked);
+    if (texWrap) texWrap.classList.toggle("accel-off", !on);
+    if (facesWrap) facesWrap.classList.toggle("accel-off", !on);
+    if ($("m3dPaintHint")) $("m3dPaintHint").textContent = on ? "已开启 · 自动刷上彩色 PBR 贴图（首次自动下 ~9GB）" : "开启后直接输出带颜色的 .glb 模型";
+    if (btn && !btn.disabled) btn.textContent = on ? "🎨 生成 Hy3D 彩色 3D (.glb)" : "🧩 生成 Hy3D 白模 (.glb)";
+    return;
+  }
+  const tm = state.m3dTexMode;
+  document.querySelectorAll("#m3dTexSeg button").forEach(b => b.classList.toggle("active", b.dataset.tm === tm));
+  const hints = {
+    native: "✨ 原生 PBR：直接烘焙 Base Color / Metallic / Roughness / Normal / AO 全套贴图。",
+    paint: "🎨 Hy3D-2.1 Paint 重上色：跳过原生贴图烘焙，直接用正面白底原图重刷 PBR（二次元平涂更贴脸；首次运行自动下 ~9 GB）。",
+    mesh: "🧊 仅白模：跳过贴图阶段，速度最快，适合先看比例/剪影/背面结构（目标面数仍生效）。"
+  };
+  $("m3dTexHint").textContent = hints[tm] || hints.native;
+  if (texWrap) texWrap.classList.toggle("accel-off", tm === "mesh");
+  if (facesWrap) facesWrap.classList.remove("accel-off");
+  const meta = M3D_ENG_META[eng] || M3D_ENG_META.pixal3d_mv;
+  if (btn && !btn.disabled) btn.textContent = meta.icon + " 生成 " + meta.title + (tm === "mesh" ? " 白模 (.glb)" : " 3D (.glb)");
+}
+function syncM3dPresetBadge(labelOverride) {
+  if (state.m3dEngine === "hy3d_mv") {
+    const st = Number($("m3dSteps").value) || 25, oc = Number($("m3dOctree").value) || 256, cf = Number($("m3dCfg").value) || 7.5;
+    $("m3dPresetBdg").textContent = (labelOverride || (M3D_PRESETS[state.m3dHy3dQuality] || M3D_PRESETS.std).label) + " · " + st + "步 · " + oc + " · CFG " + cf;
+  } else {
+    const sr = $("m3dStructRes").value || "32", ur = $("m3dUpsampleRes").value || "1536", rr = $("m3dRemeshRes").value || "768";
+    $("m3dPresetBdg").textContent = (labelOverride || (T3D_PRESETS[state.m3dQuality] || T3D_PRESETS.hq).label) + " · " + sr + "³ / " + ur + " / " + rr;
+  }
+}
+function setEngDot(dotId, stId, entry, nodesOnline) {
+  const dot = $(dotId), st = $(stId);
+  if (!dot || !st) return;
+  if (!entry) { dot.className = "dot"; st.textContent = "检测中"; return; }
+  const ok = !!entry.usable;
+  dot.className = ok ? "dot ok" : (entry.ready && nodesOnline ? "dot warn" : "dot");
+  if (ok) st.textContent = (entry.precision ? entry.precision.toUpperCase() + " 就绪" : "已就绪");
+  else if (!entry.ready) st.textContent = "缺权重";
+  else st.textContent = "缺节点";
 }
 async function load3dList(silent = false) {
   try {
     const d = await readJsonSafe(await apiFetch("/3d/list"));
     if (!d.ok) { if (!silent) show3dMsg(d.error || "加载 3D 状态失败", "err"); return; }
-    const h = d.hy3d_mv || {};
-    const mOk = !!h.ready;
-    $("m3dDotModel").classList.toggle("ok", mOk);
-    $("m3dBdgModel").classList.toggle("ok", mOk);
-    $("m3dBdgModel").classList.toggle("warn", !mOk);
-    $("m3dTxtModel").textContent = mOk ? "模型已就绪" : "模型未下载 (4.93GB)";
-    $("m3dDlWrap").classList.toggle("hidden", mOk);
-    const nOk = h.node_ok === true;
-    $("m3dDotNode").classList.toggle("ok", nOk);
-    $("m3dBdgNode").classList.toggle("ok", nOk);
-    $("m3dBdgNode").classList.toggle("warn", h.node_ok === false);
-    $("m3dTxtNode").textContent = nOk ? "3D 节点就绪" : (h.node_ok === false ? "ComfyUI 缺少 3D 节点" : "ComfyUI 离线");
-    const pOk = h.paint_node_ok === true;
-    $("m3dDotPaint").classList.toggle("ok", pOk);
-    $("m3dBdgPaint").classList.toggle("ok", pOk);
-    $("m3dBdgPaint").classList.toggle("warn", h.paint_node_ok === false);
-    $("m3dTxtPaint").textContent = pOk ? "上色节点就绪" : (h.paint_node_ok === false ? "上色需重启 ComfyUI" : "ComfyUI 离线");
+    state.m3dViewerLocal = !!d.viewer_local;
+    const s3d = d.stack3d || {};
+    state.m3dStack = s3d;
+    const engs = s3d.engines || {};
+    const nodes = s3d.nodes || null;
+    const nodesOnline = !!nodes;
+    const verEl = $("m3dComfyVer");
+    if (verEl) verEl.textContent = nodes && nodes.comfy_version ? ("ComfyUI " + nodes.comfy_version) : (nodesOnline ? "ComfyUI 在线" : "ComfyUI 离线");
+    setEngDot("m3dDotP3dMv", "m3dStP3dMv", engs.pixal3d_mv, nodesOnline);
+    setEngDot("m3dDotP3d", "m3dStP3d", engs.pixal3d, nodesOnline);
+    setEngDot("m3dDotTr2", "m3dStTr2", engs.trellis2, nodesOnline);
+    setEngDot("m3dDotHy3d", "m3dStHy3d", engs.hy3d_mv, nodesOnline);
+    const shOk = !!s3d.shared_ok;
+    $("m3dDotShared").className = shOk ? "dot ok" : "dot warn";
+    $("m3dBdgShared").className = "badge " + (shOk ? "ok" : "warn");
+    $("m3dTxtShared").textContent = shOk ? "共享VAE/DINOv3 就绪" : "缺共享VAE/DINOv3";
+    const bgFileOk = !!(s3d.helpers && s3d.helpers.birefnet && s3d.helpers.birefnet.ready);
+    const bgNodeOk = nodes ? !!nodes.bg_remove : false;
+    const bgOk = bgFileOk && (!nodesOnline || bgNodeOk);
+    $("m3dDotBg").className = bgOk ? "dot ok" : "dot warn";
+    $("m3dBdgBg").className = "badge " + (bgOk ? "ok" : "warn");
+    $("m3dTxtBg").textContent = bgOk ? "BiRefNet 就绪" : (!bgFileOk ? "缺 BiRefNet" : "缺抠图节点");
+    const pOk = !!(nodes && nodes.hy3d_paint);
+    $("m3dDotPaint").className = pOk ? "dot ok" : (nodesOnline ? "dot warn" : "dot");
+    $("m3dBdgPaint").className = "badge " + (pOk ? "ok" : (nodesOnline ? "warn" : ""));
+    $("m3dTxtPaint").textContent = pOk ? "Paint 重上色就绪" : (nodesOnline ? "缺 Paint 插件" : "Paint 待检测");
     $("m3dDiskBdg").textContent = "可用 " + (Number.isFinite(Number(d.disk_free_gb)) ? Number(d.disk_free_gb).toFixed(1) + " GB" : "--");
+    syncM3dEngineUI(true);
     render3dList(d.files || []);
     update3dTaskUI(d.tasks || []);
   } catch (e) {
     if (!silent) show3dMsg("加载 3D 状态失败：" + e.message, "err");
   }
 }
-function syncM3dPaintUI() {
-  const on = $("m3dPaintToggle") && $("m3dPaintToggle").checked;
-  if ($("m3dPaintControls")) $("m3dPaintControls").classList.toggle("accel-off", !on);
-  if ($("m3dPaintHint")) $("m3dPaintHint").textContent = on ? "已开启 · 自动刷上彩色 PBR 贴图（首次自动下 9GB）" : "开启后直接输出带颜色的 .glb 模型";
-  if ($("m3dGenBtn") && !$("m3dGenBtn").disabled) $("m3dGenBtn").textContent = on ? "🎨 生成彩色 3D 模型 (.glb)" : "🧊 生成 3D 白模 (.glb)";
-}
-$("m3dPaintToggle").onchange = syncM3dPaintUI;
+$("m3dEngGrid").onclick = e => {
+  const b = e.target.closest(".m3d-eng"); if (!b || !b.dataset.eng) return;
+  state.m3dEngine = b.dataset.eng;
+  syncM3dEngineUI();
+  show3dMsg("");
+};
+$("m3dTexSeg").onclick = e => {
+  const b = e.target.closest("button[data-tm]"); if (!b) return;
+  state.m3dTexMode = b.dataset.tm;
+  syncM3dTexUI();
+};
+$("m3dPaintToggle").onchange = syncM3dTexUI;
 $("m3dRefreshBtn").onclick = () => load3dList(false);
 $("m3dDlBtn").onclick = async () => {
   show3dMsg("");
@@ -5496,11 +6498,11 @@ $("m3dDlBtn").onclick = async () => {
   $("m3dDlProgWrap").classList.remove("hidden"); $("m3dDlBar").style.width = "2%"; $("m3dDlTxt").textContent = "连接镜像站...";
   try {
     const d = await readJsonSafe(await apiFetch("/3d/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }));
-    if (!d.ok) { show3dMsg(d.error || "启动下载失败", "err"); $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)"; return; }
+    if (!d.ok) { show3dMsg(d.error || "启动下载失败", "err"); $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 Hunyuan3D-2mv 兜底模型 (4.93 GB)"; return; }
     if (!state.m3dDlTimer) state.m3dDlTimer = setInterval(() => load3dList(true), 1200);
   } catch (e) {
     show3dMsg("下载请求失败：" + e.message, "err");
-    $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 3D 多视图模型 (4.93 GB)";
+    $("m3dDlBtn").disabled = false; $("m3dDlBtn").textContent = "⬇️ 一键下载 Hunyuan3D-2mv 兜底模型 (4.93 GB)";
   }
 };
 $("m3dSheetInput").onchange = async e => {
@@ -5513,7 +6515,7 @@ $("m3dSheetInput").onchange = async e => {
     state.m3dViews.left = drawPadWhiteSquare(im, third, 0, third, H, 1024);
     state.m3dViews.back = drawPadWhiteSquare(im, third * 2, 0, W - third * 2, H, 1024);
     renderM3dGrid();
-    show3dMsg("已自动切好三瓣并补成白底正方形！请确认 正面 / 侧面 / 背面 顺序对不对，不对就点「交换」～", "ok");
+    show3dMsg("已自动切好三瓣并补成正方形！请确认 正面 / 侧面 / 背面 顺序对不对，不对就点「交换」～", "ok");
   } catch (err) {
     show3dMsg("切图失败：" + err.message, "err");
   } finally {
@@ -5523,49 +6525,83 @@ $("m3dSheetInput").onchange = async e => {
 $("m3dSwapLB").onclick = () => { const t = state.m3dViews.left; state.m3dViews.left = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
 $("m3dSwapFB").onclick = () => { const t = state.m3dViews.front; state.m3dViews.front = state.m3dViews.back; state.m3dViews.back = t; renderM3dGrid(); };
 $("m3dClearAll").onclick = () => { state.m3dViews = { front: null, left: null, back: null, right: null }; renderM3dGrid(); show3dMsg(""); };
-function syncM3dBadge(labelOverride) {
-  const st = Number($("m3dSteps").value) || 25;
-  const oc = Number($("m3dOctree").value) || 256;
-  const cf = Number($("m3dCfg").value) || 7.5;
-  $("m3dPresetBdg").textContent = (labelOverride || "自定义") + " · " + st + "步 · " + oc + " · CFG " + cf;
-}
 $("m3dPresetPills").onclick = e => {
-  const b = e.target.closest(".pill"); if (!b || !b.dataset.q || !M3D_PRESETS[b.dataset.q]) return;
-  state.m3dQuality = b.dataset.q;
+  const b = e.target.closest(".pill"); if (!b || !b.dataset.q) return;
+  const q = b.dataset.q;
   document.querySelectorAll("#m3dPresetPills .pill").forEach(x => x.classList.toggle("active", x === b));
-  const p = M3D_PRESETS[state.m3dQuality];
-  $("m3dSteps").value = String(p.steps);
-  $("m3dOctree").value = String(p.octree);
-  $("m3dCfg").value = String(p.cfg);
-  syncM3dBadge(p.label);
+  if (state.m3dEngine === "hy3d_mv") {
+    state.m3dHy3dQuality = q;
+    const p = M3D_PRESETS[q] || M3D_PRESETS.std;
+    $("m3dSteps").value = String(p.steps);
+    $("m3dOctree").value = String(p.octree);
+    $("m3dCfg").value = String(p.cfg);
+    syncM3dPresetBadge(p.label);
+  } else {
+    state.m3dQuality = q;
+    const p = T3D_PRESETS[q] || T3D_PRESETS.hq;
+    $("m3dStructRes").value = p.struct_res;
+    $("m3dUpsampleRes").value = String(p.upsample_res);
+    $("m3dRemeshRes").value = String(p.remesh_res);
+    syncM3dPresetBadge(p.label);
+  }
 };
-["m3dSteps", "m3dOctree", "m3dCfg"].forEach(id => {
+["m3dStructRes", "m3dUpsampleRes", "m3dRemeshRes", "m3dSteps", "m3dOctree", "m3dCfg"].forEach(id => {
   const el = $(id);
-  if (el) el.onchange = () => syncM3dBadge("自定义");
+  if (el) el.onchange = () => syncM3dPresetBadge("自定义");
 });
 $("m3dGenBtn").onclick = async () => {
   show3dMsg("");
-  if (!state.m3dViews.front) { show3dMsg("请至少上传「正面」参考图（或点上面一键切三视图长图）。", "err"); return; }
-  const p = M3D_PRESETS[state.m3dQuality] || M3D_PRESETS.std;
-  const paintOn = !!($("m3dPaintToggle") && $("m3dPaintToggle").checked);
+  const eng = state.m3dEngine;
+  const engMeta = M3D_ENG_META[eng] || M3D_ENG_META.pixal3d_mv;
+  if (!state.m3dViews.front) { show3dMsg(engMeta.multiview ? "请至少上传「正面」参考图（或点上面一键切三视图长图）。" : "请先上传 1 张清晰参考图。", "err"); return; }
+  const isLegacy = eng === "hy3d_mv";
   const btn = $("m3dGenBtn"), t0 = Date.now();
-  btn.disabled = true; btn.textContent = (paintOn ? "建模+上色中... " : "建模中... ") + "0s";
-  state.m3dTimer = setInterval(() => { btn.textContent = (paintOn ? "建模+上色中... " : "建模中... ") + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
+  const labelRun = isLegacy ? ($("m3dPaintToggle").checked ? "建模+上色中... " : "建模中... ") : (state.m3dTexMode === "mesh" ? "建模白模中... " : "3D 建模+贴图中... ");
+  btn.disabled = true; btn.textContent = labelRun + "0s";
+  state.m3dTimer = setInterval(() => { btn.textContent = labelRun + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
   try {
     const views = {};
-    for (const k of ["front", "left", "back", "right"]) { if (state.m3dViews[k]) views[k] = state.m3dViews[k]; }
-    const effSteps = Number($("m3dSteps").value) || p.steps;
-    const effOctree = Number($("m3dOctree").value) || p.octree;
-    const effRes = effOctree >= 320 ? 4096 : p.res;
-    const payload = {
-      views, steps: effSteps, octree_resolution: effOctree, resolution: effRes,
-      cfg: Number($("m3dCfg").value) || p.cfg || 7.5,
-      seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
-      paint_enabled: paintOn,
-      texture_size: Number($("m3dTexSize").value) || 2048,
-      target_faces: Number($("m3dFaces").value),
-      async: true
-    };
+    const slotKeys = engMeta.multiview ? ["front", "left", "back", "right"] : ["front"];
+    for (const k of slotKeys) { if (state.m3dViews[k]) views[k] = state.m3dViews[k]; }
+    let payload;
+    if (isLegacy) {
+      const p = M3D_PRESETS[state.m3dHy3dQuality] || M3D_PRESETS.std;
+      const effOctree = Number($("m3dOctree").value) || p.octree;
+      payload = {
+        engine: "hy3d_mv",
+        views,
+        steps: Number($("m3dSteps").value) || p.steps,
+        octree_resolution: effOctree,
+        resolution: effOctree >= 320 ? 4096 : p.res,
+        cfg: Number($("m3dCfg").value) || p.cfg || 7.5,
+        seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
+        paint_enabled: !!$("m3dPaintToggle").checked,
+        texture_size: Number($("m3dTexSize").value) || 2048,
+        target_faces: Number($("m3dFaces").value),
+        async: true
+      };
+    } else {
+      const p = T3D_PRESETS[state.m3dQuality] || T3D_PRESETS.hq;
+      payload = {
+        engine: eng,
+        views,
+        quality: state.m3dQuality,
+        texture_mode: state.m3dTexMode,
+        texture_size: Number($("m3dTexSize").value) || 2048,
+        target_faces: Number($("m3dFaces").value),
+        bg_remove: !!$("m3dBgRemove").checked,
+        fov: Number($("m3dFov").value) || 20,
+        struct_res: $("m3dStructRes").value || p.struct_res,
+        upsample_res: Number($("m3dUpsampleRes").value) || p.upsample_res,
+        remesh_res: Number($("m3dRemeshRes").value) || p.remesh_res,
+        steps_struct: p.steps_struct,
+        steps_shape: p.steps_shape,
+        steps_upsample: p.steps_upsample,
+        steps_tex: p.steps_tex,
+        seed: $("m3dSeed").value === "" ? -1 : Number($("m3dSeed").value),
+        async: true
+      };
+    }
     let d = await readJsonSafe(await apiFetch("/3d/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
     if (d.ok && d.status === "running" && d.job_id) {
       let netErrs = 0;
@@ -5584,25 +6620,29 @@ $("m3dGenBtn").onclick = async () => {
       }
     }
     if (!d.ok) { show3dMsg(d.error || "3D 生成失败", "err"); return; }
-    $("m3dResCard").classList.remove("hidden");
-    $("m3dResSize").textContent = fmtSize(d.size || 0);
-    $("m3dResName").textContent = d.filename || "model.glb";
-    $("m3dResDl").href = d.url; $("m3dResDl").download = d.filename || "model.glb";
-    const meta = $("m3dResMeta"); meta.innerHTML = "";
-    const mTags = [(d.views || []).length + " 视角", d.steps + "步", "CFG " + d.cfg, "精度 " + d.octree_resolution];
-    if (d.painted) mTags.push("🎨 PBR 贴图 " + (d.texture_size || 2048));
-    else mTags.push("白模");
-    mTags.push("Seed " + d.seed, d.elapsed + "s");
-    mTags.forEach(t => { const s = document.createElement("span"); s.textContent = t; meta.appendChild(s); });
-    show3dMsg((d.painted ? "彩色 3D 模型生成成功！" : "3D 白模生成成功！") + "点下方按钮下载 .glb 文件～", "ok");
+    const tags = [engMeta.title];
+    if (d.precision) tags.push(String(d.precision).toUpperCase());
+    tags.push((d.views || []).length + " 视角");
+    if (isLegacy) {
+      tags.push(d.steps + "步", "CFG " + d.cfg, "精度 " + d.octree_resolution);
+    } else {
+      tags.push(d.struct_res + "³/" + d.upsample_res + "/" + d.remesh_res);
+    }
+    if (d.texture_mode === "paint" || (isLegacy && d.painted)) tags.push("🎨 Paint " + (d.texture_size || 2048));
+    else if (d.texture_mode === "native") tags.push("✨ PBR " + (d.texture_size || 2048));
+    else tags.push("🧊 白模");
+    if (d.target_faces > 0) tags.push(d.target_faces + " 面");
+    tags.push("Seed " + d.seed, d.elapsed + "s");
+    show3dMsg("3D 模型生成成功！已自动加载下方预览，也可直接下载 .glb～", "ok");
+    await open3dPreview({ url: d.url, filename: d.filename || "model.glb", size: d.size || 0, tags });
     load3dList(true);
   } catch (e) {
     show3dMsg("请求失败：" + e.message, "err");
   } finally {
-    clearInterval(state.m3dTimer); btn.disabled = false; syncM3dPaintUI();
+    clearInterval(state.m3dTimer); btn.disabled = false; syncM3dTexUI();
   }
 };
-renderM3dGrid(); syncM3dPaintUI(); renderMossEditGrid(); syncUI(); loadModels(); loadGallery();
+renderMossEditGrid(); syncUI(); syncM3dEngineUI(); switchView(state.defaultView || "3d"); loadModels(); loadGallery();
 </script>
 </body>
 </html>
@@ -5612,6 +6652,7 @@ renderM3dGrid(); syncM3dPaintUI(); renderMossEditGrid(); syncUI(); loadModels();
 def _render_main_html() -> bytes:
     enabled = _auth_enabled()
     html = HTML_PAGE.replace("/*__AUTH_ENABLED__*/false", "true" if enabled else "false")
+    html = html.replace('/*__DEFAULT_VIEW__*/"3d"', json.dumps(DEFAULT_VIEW))
     html = html.replace("__AUTH_BTN_CLS__", "" if enabled else "hidden")
     html = html.replace("__NOPASS_CLS__", "hidden" if enabled else "")
     return html.encode("utf-8")
@@ -5758,8 +6799,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
         elif path == "/gallery":
             self._send_json(200, _list_gallery())
+        elif path == "/static/model-viewer.min.js":
+            if not os.path.isfile(VIEWER_JS_PATH):
+                self._send_json(404, {"ok": False, "error": "Local model-viewer bundle not cached"})
+                return
+            try:
+                sz = os.path.getsize(VIEWER_JS_PATH)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(sz))
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.end_headers()
+                with open(VIEWER_JS_PATH, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, length=256 * 1024)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
         elif path == "/3d/list":
-            ckpt_dir = os.path.join(COMFY_DIR, "models", "checkpoints")
+            models_base = os.path.join(COMFY_DIR, "models")
             info = discover_models(check_remote=True)
             tasks = [t for t in _list_tasks() if t.get("source") == "hy3d_mv"]
             self._send_json(200, {
@@ -5767,22 +6823,27 @@ class Handler(BaseHTTPRequestHandler):
                 "files": _list_3d_outputs(),
                 "tasks": tasks,
                 "hy3d_mv": info.get("hy3d_mv"),
-                "disk_free_gb": _disk_free_gb(ckpt_dir),
+                "stack3d": info.get("stack3d"),
+                "viewer_local": os.path.isfile(VIEWER_JS_PATH),
+                "disk_free_gb": _disk_free_gb(models_base),
+                "version": APP_VERSION,
             })
         elif path == "/3d/file":
             qs = urllib.parse.parse_qs(parsed.query)
             rel_name = qs.get("name", [""])[0]
+            inline_mode = qs.get("inline", ["0"])[0] == "1"
             full = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), rel_name, GLB_EXTS)
             if not full:
                 self._send_json(404, {"ok": False, "error": "3D 文件不存在或路径非法"})
                 return
             try:
                 sz = os.path.getsize(full)
-                dl_name = os.path.basename(full).replace('"', "_")
+                dl_name = re.sub(r'["\r\n]', "_", os.path.basename(full))
+                disp = "inline" if inline_mode else "attachment"
                 self.send_response(200)
                 self.send_header("Content-Type", "model/gltf-binary")
                 self.send_header("Content-Length", str(sz))
-                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Content-Disposition", f'{disp}; filename="{dl_name}"')
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 with open(full, "rb") as f:
@@ -6588,31 +7649,71 @@ class Handler(BaseHTTPRequestHandler):
                 return
             t0 = time.monotonic()
             t0_wall = time.time()
+            saved_paths: list[str] = []
             try:
+                engine = str(req.get("engine", "hy3d_mv")).strip().lower()
+                if engine not in ALLOWED_3D_ENGINES:
+                    raise ValueError(f"不支持的 3D 引擎：{engine}")
+                raw_views = req.get("views") if isinstance(req.get("views"), dict) else {}
+                if not (isinstance(raw_views.get("front"), str) and raw_views.get("front", "").strip()):
+                    raise ValueError("请至少上传「正面」参考图。")
+                info_local = discover_models(check_remote=False)
+                if engine in ("pixal3d_mv", "pixal3d", "trellis2"):
+                    eng_info = ((info_local.get("stack3d") or {}).get("engines") or {}).get(engine) or {}
+                    if not eng_info.get("ready"):
+                        raise ValueError(f"未找到 {eng_info.get('label', engine)} 模型权重，请先运行 start_3d.sh 部署 3D 模型栈。")
+                else:
+                    h_info = info_local.get("hy3d_mv") or {}
+                    if not h_info.get("ready"):
+                        raise ValueError(f"未找到多视图 3D 模型（{HY3D_MV_FILENAME}），请先在「🧊 3D 工坊」切到 Hy3D-2mv 一键下载。")
+
                 in_dir = os.path.join(COMFY_DIR, "input")
                 saved_views: dict[str, str] = {}
-                raw_views = req.get("views") if isinstance(req.get("views"), dict) else {}
                 for slot in ("front", "left", "back", "right"):
                     b64 = raw_views.get(slot)
                     if b64 and isinstance(b64, str):
-                        saved_views[slot] = _save_ref_b64(b64, in_dir)
-                wf, meta = build_3d_workflow(
-                    views=saved_views,
-                    steps=req.get("steps", 25),
-                    cfg=req.get("cfg", 7.5),
-                    seed=req.get("seed", -1),
-                    octree_resolution=req.get("octree_resolution", 256),
-                    resolution=req.get("resolution", 3072),
-                    paint_enabled=bool(req.get("paint_enabled", False)),
-                    texture_size=req.get("texture_size", 2048),
-                    target_faces=req.get("target_faces", 40000),
-                    models_info=discover_models(check_remote=False),
-                )
+                        saved_name = _save_ref_b64(b64, in_dir)
+                        saved_views[slot] = saved_name
+                        saved_paths.append(os.path.join(in_dir, saved_name))
+                if engine in ("pixal3d_mv", "pixal3d", "trellis2"):
+                    wf, meta = build_pixal_trellis_workflow(
+                        engine=engine,
+                        views=saved_views,
+                        quality=str(req.get("quality", "hq")),
+                        texture_mode=str(req.get("texture_mode", "native")),
+                        texture_size=req.get("texture_size", 2048),
+                        target_faces=req.get("target_faces", 100000),
+                        bg_remove=bool(req.get("bg_remove", True)),
+                        fov=req.get("fov", 20.0),
+                        seed=req.get("seed", -1),
+                        struct_res=req.get("struct_res"),
+                        upsample_res=req.get("upsample_res"),
+                        remesh_res=req.get("remesh_res"),
+                        steps_struct=req.get("steps_struct"),
+                        steps_shape=req.get("steps_shape"),
+                        steps_upsample=req.get("steps_upsample"),
+                        steps_tex=req.get("steps_tex"),
+                        models_info=info_local,
+                        nodes_info=None,
+                    )
+                else:
+                    wf, meta = build_3d_workflow(
+                        views=saved_views,
+                        steps=req.get("steps", 25),
+                        cfg=req.get("cfg", 7.5),
+                        seed=req.get("seed", -1),
+                        octree_resolution=req.get("octree_resolution", 256),
+                        resolution=req.get("resolution", 3072),
+                        paint_enabled=bool(req.get("paint_enabled", False)),
+                        texture_size=req.get("texture_size", 2048),
+                        target_faces=req.get("target_faces", 40000),
+                        models_info=info_local,
+                    )
                 if bool(req.get("async", True)):
                     job_id = _start_3d_job(wf, meta, t0, t0_wall)
                     self._send_json(200, {"ok": True, "status": "running", "job_id": job_id})
                     return
-                glb = _submit_and_wait_3d(wf, t0_wall)
+                glb = _submit_and_wait_3d(wf, t0_wall, str(meta.get("save_prefix", "")))
                 fname = glb["filename"]
                 sub = glb["subfolder"].strip("/")
                 rel = f"{sub}/{fname}" if sub else fname
@@ -6627,8 +7728,18 @@ class Handler(BaseHTTPRequestHandler):
                     **meta,
                 })
             except ValueError as exc:
+                for p in saved_paths:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
                 self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
+                for p in saved_paths:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
                 self._send_json(500, {"ok": False, "error": _friendly_error(str(exc))})
             return
 
