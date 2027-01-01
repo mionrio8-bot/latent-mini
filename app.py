@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v6.2 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
+"""Latent Mini v6.2.1 — mobile-first dark web UI server for ComfyUI + Hunyuan3D-2mv/Paint + KohakuMossTrainer (ROCm / W7900D)."""
 from __future__ import annotations
 
 import base64
@@ -3384,7 +3384,7 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v6.2</span></div>
+    <div class="brand">Latent Mini <span class="ver">v6.2.1</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -4626,7 +4626,7 @@ function uploadRawWithProgress(url, file) {
     xhr.onload = () => {
       if (xhr.status === 401 && state.authEnabled) { location.replace("/"); reject(new Error("请先登录")); return; }
       try { resolve({ status: xhr.status, data: JSON.parse(xhr.responseText || "{}") }); }
-      catch (err) { reject(new Error("响应解析失败")); }
+      catch (err) { reject(new Error("HTTP " + xhr.status + " 响应解析失败" + (xhr.status === 413 ? "（文件过大）" : (xhr.status === 502 || xhr.status === 504 ? "（网关超时）" : "")))); }
     };
     xhr.onerror = () => reject(new Error("网络中断"));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
@@ -4635,11 +4635,54 @@ function uploadRawWithProgress(url, file) {
 }
 async function handleTrainZipUpload(file) {
   if (!state.trJobId) { showTrMsg("请先选择或创建数据集", "err"); return; }
-  showTrMsg(""); $("trUpProgWrap").classList.remove("hidden"); $("trUpProgBar").style.width = "0%"; $("trUpProgTxt").textContent = "准备上传 ZIP...";
+  if (!file || !file.size) { showTrMsg("请选择非空 .zip 压缩包", "err"); $("trZipInput").value = ""; return; }
+  const CHUNK = 4 * 1024 * 1024;
+  const uid = makeUploadId();
+  const total = file.size;
+  const t0 = Date.now();
+  showTrMsg(""); $("trUpProgWrap").classList.remove("hidden"); $("trUpProgBar").style.width = "0%";
+  $("trUpProgTxt").textContent = "准备分片上传 " + fmtSize(total) + "...";
   try {
-    const url = "/train/upload?job=" + encodeURIComponent(state.trJobId) + "&type=zip&filename=" + encodeURIComponent(file.name);
-    const { data: d } = await uploadRawWithProgress(url, file);
+    let offset = 0, lastRes = null;
+    while (offset < total) {
+      const end = Math.min(total, offset + CHUNK);
+      const slice = file.slice(offset, end);
+      const qs = new URLSearchParams({
+        job: state.trJobId,
+        type: "zip",
+        filename: file.name,
+        upload_id: uid,
+        offset: String(offset),
+        total: String(total)
+      });
+      const url = "/train/upload?" + qs.toString();
+      let tries = 0;
+      while (true) {
+        try {
+          lastRes = await sendUploadChunk(url, slice, loaded => {
+            const done = Math.min(total, offset + loaded);
+            const pct = total > 0 ? Math.min(99, Math.round(done * 100 / total)) : 0;
+            const sec = Math.max(0.2, (Date.now() - t0) / 1000);
+            $("trUpProgBar").style.width = pct + "%";
+            $("trUpProgTxt").textContent = done >= total
+              ? "解压导入中..."
+              : ("上传中 " + pct + "% · " + fmtSize(done) + " / " + fmtSize(total) + " · " + fmtSize(done / sec) + "/s");
+          });
+          break;
+        } catch (err) {
+          tries += 1;
+          const msg = String((err && err.message) || "");
+          if (tries >= 3 || msg.includes("登录") || msg.includes("过大") || msg.includes("超出") || msg.includes("过期") || msg.includes("格式") || msg.includes("无效") || msg.includes("参数")) throw err;
+          $("trUpProgTxt").textContent = "网络抖动，重试中 (" + tries + "/3)...";
+          await new Promise(r => setTimeout(r, 1200));
+        }
+      }
+      offset = end;
+    }
+    const d = lastRes || {};
     if (!d.ok) { showTrMsg(d.error || "ZIP 上传失败", "err"); return; }
+    $("trUpProgBar").style.width = "100%";
+    $("trUpProgTxt").textContent = "上传完成！";
     showTrMsg("已导入 " + d.added_count + " 张图片（自动导入标注 " + (d.captioned_count || 0) + " 条" + (d.skipped_count ? "，跳过 " + d.skipped_count + " 项" : "") + "）", "ok");
     await loadTrainJob(state.trJobId);
     loadTrainInfo(true);
@@ -5794,6 +5837,119 @@ class Handler(BaseHTTPRequestHandler):
         up_type = qs.get("type", [""])[0].strip().lower()
         orig_name = urllib.parse.unquote(qs.get("filename", [""])[0]).strip()
         is_zip = up_type == "zip" or orig_name.lower().endswith(".zip") or ("zip" in ctype)
+        upload_id = (qs.get("upload_id", [""])[0] or "").strip().lower()
+        if is_zip and upload_id:
+            try:
+                if not _UPLOAD_ID_RE.match(upload_id):
+                    raise ValueError("无效的上传会话 ID")
+                jid = sanitize_job_id(job_id)
+                jdir = _train_job_dir(jid, must_exist=True)
+                ds_dir = _job_paths(jdir)["images"]
+                os.makedirs(ds_dir, exist_ok=True)
+                offset = int(qs.get("offset", ["0"])[0])
+                total = int(qs.get("total", ["0"])[0])
+                cl_str = self.headers.get("Content-Length")
+                if cl_str is None:
+                    raise ValueError("缺少 Content-Length")
+                content_len = int(cl_str)
+                if total <= 0 or total > MAX_ZIP_BYTES or offset < 0 or offset >= total:
+                    raise ValueError(f"ZIP 大小或偏移量超出限制（≤ {MAX_ZIP_BYTES // (1024 * 1024)} MB）")
+                if content_len <= 0 or content_len > MAX_UPLOAD_CHUNK_BYTES or (offset + content_len) > total:
+                    raise ValueError("单个分片大小非法（≤ 32MB）")
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": f"无效的分片参数：{exc}"})
+                return
+
+            part_path = ""
+            try:
+                with _UPLOAD_LOCK:
+                    _prune_upload_sessions_locked()
+                    sess = _UPLOAD_SESSIONS.get(upload_id)
+                    if sess is None:
+                        if offset != 0:
+                            self._send_json(409, {"ok": False, "error": "上传会话已过期，请重新上传"})
+                            return
+                        part_path = os.path.join(jdir, f".up_zip_{upload_id}.part")
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                        sess = {
+                            "kind": "train_zip",
+                            "job_id": jid,
+                            "safe_name": "",
+                            "part_path": part_path,
+                            "total": total,
+                            "updated_at": time.monotonic(),
+                        }
+                        _UPLOAD_SESSIONS[upload_id] = sess
+                    else:
+                        if sess.get("kind") != "train_zip" or sess.get("job_id") != jid or sess.get("total") != total:
+                            self._send_json(400, {"ok": False, "error": "分片参数与初始会话不一致"})
+                            return
+                        sess["updated_at"] = time.monotonic()
+                        part_path = str(sess["part_path"])
+
+                remaining = content_len
+                chunks: list[bytes] = []
+                while remaining > 0:
+                    buf = self.rfile.read(min(1024 * 1024, remaining))
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    remaining -= len(buf)
+                if remaining != 0:
+                    self._send_json(400, {"ok": False, "error": "分片传输中断，请重试"})
+                    return
+
+                cur_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+                if cur_size == offset + content_len and (offset + content_len) < total:
+                    self._send_json(200, {"ok": True, "done": False, "received": cur_size, "total": total})
+                    return
+                if cur_size != offset:
+                    self._send_json(409, {"ok": False, "error": f"分片偏移不一致（期望 {cur_size}，收到 {offset}）"})
+                    return
+
+                mode = "wb" if offset == 0 else "ab"
+                with open(part_path, mode) as f:
+                    for b in chunks:
+                        f.write(b)
+                new_size = offset + content_len
+                if new_size < total:
+                    self._send_json(200, {"ok": True, "done": False, "received": new_size, "total": total})
+                    return
+
+                res = extract_zip_safely(part_path, ds_dir)
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+                with _UPLOAD_LOCK:
+                    _UPLOAD_SESSIONS.pop(upload_id, None)
+                self._send_json(200, {"ok": True, "done": True, **res})
+            except ValueError as exc:
+                if part_path:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except OSError:
+                        pass
+                with _UPLOAD_LOCK:
+                    _UPLOAD_SESSIONS.pop(upload_id, None)
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                if part_path and offset + content_len >= total:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except OSError:
+                        pass
+                    with _UPLOAD_LOCK:
+                        _UPLOAD_SESSIONS.pop(upload_id, None)
+                self._send_json(500, {"ok": False, "error": f"ZIP 上传解压失败：{exc}"})
+            return
+
         tmp_path: str | None = None
         try:
             jid = sanitize_job_id(job_id)
@@ -6047,7 +6203,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     _UPLOAD_SESSIONS[upload_id] = sess
                 else:
-                    if sess["safe_name"] != safe_name or sess["total"] != total:
+                    if sess.get("kind", "lora") != "lora" or sess["safe_name"] != safe_name or sess["total"] != total:
                         self._send_json(400, {"ok": False, "error": "分片参数与初始会话不一致"})
                         return
                     sess["updated_at"] = time.monotonic()
@@ -6454,7 +6610,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     lock_state = "password-protected" if _auth_enabled() else "OPEN (no MINI_PASS set)"
-    print(f"Latent Mini v6.2 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
+    print(f"Latent Mini v6.2.1 listening on http://{HOST}:{PORT} [{lock_state}] -> ComfyUI {COMFY_URL} ({COMFY_DIR})", flush=True)
     srv.serve_forever()
 
 
