@@ -151,7 +151,7 @@ pip_install_safe() {
   [[ -f "$req_file" ]] || return 0
   local filtered rc=0
   filtered="$(mktemp)"
-  grep -viE '^\s*(#|$|-r\b|--requirement\b|-i\b|--index-url\b|--extra-index-url\b|-f\b|--find-links\b|--trusted-host\b|(torch|torchvision|torchaudio|triton|pytorch-triton-rocm|xformers)([<>=!~ \[]|$))' "$req_file" > "$filtered" || true
+  grep -viE '^\s*(#|$|-r\b|--requirement\b|-i\b|--index-url\b|--extra-index-url\b|-f\b|--find-links\b|--trusted-host\b|(torch|torchvision|torchaudio|triton|pytorch-triton-rocm|xformers|comfyui-workflow-templates)([<>=!~ \[-]|$))' "$req_file" > "$filtered" || true
   if [[ -s "$filtered" ]]; then
     local c_args=()
     [[ -s "$TORCH_CONSTRAINTS" ]] && c_args=(-c "$TORCH_CONSTRAINTS")
