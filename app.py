@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latent Mini v7.1 — 3D Studio (Pixal3D + TRELLIS.2 + Hunyuan3D-2.1 Paint ROCm) + image gen + LoRA web UI."""
+"""Latent Mini v7.2 — 3D Studio (Pixal3D + TRELLIS.2 + Direct3D-V3 1.1 + UltraTex + Hy3D Paint ROCm) + image gen + LoRA web UI."""
 from __future__ import annotations
 
 import base64
@@ -8,6 +8,7 @@ import codecs
 import hmac
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import random
@@ -29,7 +30,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-APP_VERSION = "v7.1"
+APP_VERSION = "v7.2"
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "7860"))
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
@@ -132,6 +133,8 @@ MOSS_EDIT_PRESET: dict[str, Any] = {
     "edit_format": "Moss-Image-Edit",
 }
 GLB_EXTS = {".glb"}
+MESH_UPLOAD_EXTS = {".glb", ".gltf", ".obj", ".stl"}
+MAX_MESH_UPLOAD_BYTES = 32 * 1024 * 1024  # 32 MB raw upload cap (~42.7 MB b64, leaves room for ref PNGs in 64 MB JSON body)
 HY3D_MV_FILENAME = "hunyuan3d-dit-v2-mv_fp16.safetensors"
 HY3D_MV_URL = "https://hf-mirror.com/Comfy-Org/Hunyuan-3D-2.0/resolve/main/split_files/hunyuan3d-dit-v2-mv_fp16.safetensors"
 MAX_3D_CKPT_BYTES = 16 * 1024 * 1024 * 1024  # 16 GB cap for BF16 3D models
@@ -507,6 +510,39 @@ def _check_3d_nodes(comfy_url: str | None = None) -> dict[str, Any]:
         "hy3d_paint": has("Hunyuan3DPaintLoaderROCm", "Hunyuan3DPaintROCm"),
         "paint_view_res_opts": _node_combo_options(info_map, "Hunyuan3DPaintLoaderROCm", "view_resolution"),
         "paint_tex_size_opts": _node_combo_options(info_map, "Hunyuan3DPaintLoaderROCm", "texture_size"),
+        "unwrap_mesh": has("UnwrapMesh"),
+        "block_sparse_attn": has("BlockSparseAttention"),
+        "model_attn_backend": has("ModelAttentionBackend"),
+        "direct3d_v3": has(
+            "Load3DAdvanced",
+            "Get3DComponents",
+            "CLIPVisionLoader",
+            "Direct3DV3Conditioning",
+            "Direct3DV3UpsampleStage",
+            "Direct3DV3Decode",
+            "CFGOverride",
+            "KSampler",
+            "RemeshMesh",
+            "DecimateMesh",
+            "SaveGLB",
+        ),
+        "ultratex": has(
+            "Load3DAdvanced",
+            "Get3DComponents",
+            "CreateCameraOrbit",
+            "RenderMesh",
+            "UltraTexConditioning",
+            "ConditioningLoader",
+            "EmptyFlux2LatentImage",
+            "LoraLoaderModelOnly",
+            "VAELoader",
+            "VAEDecode",
+            "BakeTextureFromViews",
+            "SplitImageChannels",
+            "ResizeAndPadImage",
+            "ApplyTextureToMesh",
+            "SaveGLB",
+        ),
     }
 
 
@@ -532,16 +568,33 @@ def discover_3d_stack(
     bgs = _scan_safetensors("background_removal", comfy_dir)
     geos = _scan_safetensors("geometry_estimation", comfy_dir)
     ckpts = _scan_safetensors("checkpoints", comfy_dir)
+    loras = _scan_safetensors("loras", comfy_dir)
+    embeds = _scan_safetensors("embeddings", comfy_dir)
 
     p3d_mv = _describe_3d_file(unets, ["pixal3d_multiview", "pixal3d_mv"])
     p3d_sv = _describe_3d_file(unets, ["pixal3d_bf16", "pixal3d_int8", "pixal3d"], ("multiview", "_mv"))
     tr2 = _describe_3d_file(unets, ["trellis_2", "trellis2"], ("vae", "shape", "texture"))
     shape_vae = _describe_3d_file(vaes, ["trellis_2_shape_vae", "trellis2_shape_vae"])
     tex_vae = _describe_3d_file(vaes, ["trellis_2_texture_vae", "trellis2_texture_vae"])
-    dino = _describe_3d_file(clips, ["dino_v3_l_naf", "dino_v3_vit_l", "dino_v3", "dinov3"])
-    birefnet = _describe_3d_file(bgs, ["birefnet"])
+    dino = _describe_3d_file(clips, ["dino_v3_l_naf", "dino_v3_vit_l", "dino_v3", "dinov3"], ("vit_h",))
+    birefnet = _describe_3d_file(bgs, ["birefnet.safetensors", "birefnet"], ("birefnet_v2",))
+    birefnet_v2 = _describe_3d_file(bgs, ["birefnet_v2_dis5k", "birefnet_v2"])
     moge = _describe_3d_file(geos, ["moge_2", "moge2", "moge"])
     hy3d = _match_hy3d_mv(ckpts)
+
+    # Pro 3D: Direct3D-V3 1.1 (prefer v1.1 bf16 -> v1.1 int8 -> v1.0 fp16/int8)
+    d3d_512 = _describe_3d_file(unets, ["direct3d_v3_1.1_512", "direct3d_v3_512"], ("texture",))
+    d3d_1024 = _describe_3d_file(unets, ["direct3d_v3_1.1_1024", "direct3d_v3_1024"], ("texture",))
+    d3d_1536 = _describe_3d_file(unets, ["direct3d_v3_1.1_1536", "direct3d_v3_1536"], ("texture",))
+    dino_h = _describe_3d_file(clips, ["dino_v3_vit_h"])
+
+    # Pro 3D: UltraTex (FLUX.2 Klein base 9B)
+    ut_base = _describe_3d_file(unets, ["flux-2-klein-base-9b", "flux2-klein-base-9b", "flux_2_klein_base_9b"])
+    ut_distill = _describe_3d_file(loras, ["flux-2-klein-9b_distill_lora", "klein-9b_distill"])
+    ut_albedo = _describe_3d_file(loras, ["ultratex_flux2_klein_9b_albedo_lora", "ultratex_flux2_klein_9b_lora_albedo", "ultratex_albedo"])
+    ut_mr = _describe_3d_file(loras, ["ultratex_flux2_klein_9b_metallic_roughness_lora", "ultratex_flux2_mr", "ultratex_metallic_roughness"])
+    ut_empty = _describe_3d_file(embeds, ["flux-2-klein-9b_empty_prompt", "klein-9b_empty_prompt"])
+    ut_vae = _describe_3d_file(vaes, ["ultratex_flux2_vae"])
 
     online = (check_comfy_ok(comfy_url) if comfy_ok is None else bool(comfy_ok)) if check_remote else False
     nodes = _check_3d_nodes(comfy_url) if online else None
@@ -592,6 +645,72 @@ def discover_3d_stack(
                 miss.append("Hunyuan3D 原生节点")
         return miss
 
+    d3d_miss: list[str] = []
+    if not d3d_512["ready"]:
+        d3d_miss.append("Direct3D-V3 512")
+    if not d3d_1024["ready"]:
+        d3d_miss.append("Direct3D-V3 1024")
+    if not d3d_1536["ready"]:
+        d3d_miss.append("Direct3D-V3 1536")
+    if not dino_h["ready"]:
+        d3d_miss.append("DINOv3 ViT-H")
+    if nodes is not None and not nodes.get("direct3d_v3"):
+        d3d_miss.append("ComfyUI 节点 (需 >=0.49.0)")
+
+    ut_miss: list[str] = []
+    if not ut_base["ready"]:
+        ut_miss.append("FLUX.2 Klein 9B")
+    if not ut_distill["ready"]:
+        ut_miss.append("Distill LoRA")
+    if not ut_albedo["ready"]:
+        ut_miss.append("Albedo LoRA")
+    if not ut_empty["ready"]:
+        ut_miss.append("empty_prompt 向量")
+    if not ut_vae["ready"]:
+        ut_miss.append("UltraTex VAE")
+    if nodes is not None and not nodes.get("ultratex"):
+        ut_miss.append("ComfyUI 节点 (需 >=0.46.0)")
+
+    d3d_ver = "1.1" if any("1.1" in (x.get("file") or "") for x in (d3d_512, d3d_1024, d3d_1536)) else ("1.0" if d3d_512["ready"] else "")
+    pro: dict[str, dict[str, Any]] = {
+        "direct3d_v3": {
+            "label": "Direct3D-V3 精修",
+            "license": "MIT 可商用",
+            "commercial": True,
+            "version": d3d_ver,
+            "ready": bool(d3d_512["ready"] and dino_h["ready"]),
+            "usable": len(d3d_miss) == 0,
+            "precision": d3d_1536.get("precision") or d3d_1024.get("precision") or d3d_512.get("precision") or "",
+            "files": {
+                "m512": d3d_512,
+                "m1024": d3d_1024,
+                "m1536": d3d_1536,
+                "dino_h": dino_h,
+                "birefnet_v2": birefnet_v2 if birefnet_v2["ready"] else birefnet,
+            },
+            "missing": d3d_miss,
+        },
+        "ultratex": {
+            "label": "UltraTex 重绘贴图",
+            "license": "FLUX 非商用权重",
+            "commercial": False,
+            "ready": bool(ut_base["ready"] and ut_albedo["ready"] and ut_empty["ready"] and ut_vae["ready"] and ut_distill["ready"]),
+            "mr_ready": bool(ut_mr["ready"]),
+            "usable": len(ut_miss) == 0,
+            "precision": ut_base.get("precision") or "",
+            "files": {
+                "base": ut_base,
+                "distill_lora": ut_distill,
+                "albedo_lora": ut_albedo,
+                "mr_lora": ut_mr,
+                "empty_prompt": ut_empty,
+                "vae": ut_vae,
+                "birefnet": birefnet if birefnet["ready"] else birefnet_v2,
+            },
+            "missing": ut_miss,
+        },
+    }
+
     engines: dict[str, dict[str, Any]] = {
         "pixal3d_mv": {
             "label": "Pixal3D 多视图",
@@ -638,10 +757,12 @@ def discover_3d_stack(
             "texture_vae": tex_vae,
             "dino_v3": dino,
             "birefnet": birefnet,
+            "birefnet_v2": birefnet_v2,
             "moge2": moge,
         },
         "nodes": nodes,
         "engines": engines,
+        "pro": pro,
         "presets": T3D_QUALITY_PRESETS,
         "hy3d_presets": HY3D_QUALITY_PRESETS,
     }
@@ -2789,8 +2910,15 @@ def _submit_and_wait_3d(workflow: dict[str, Any], t0_wall: float, expected_prefi
     raise RuntimeError("3D 生成超时，请检查 ComfyUI 队列与日志。")
 
 
-def _start_3d_job(wf: dict[str, Any], meta: dict[str, Any], t0: float, t0_wall: float) -> str:
+def _start_3d_job(
+    wf: dict[str, Any],
+    meta: dict[str, Any],
+    t0: float,
+    t0_wall: float,
+    cleanup_paths: list[str] | None = None,
+) -> str:
     job_id = secrets.token_hex(8)
+    to_clean = list(cleanup_paths or [])
     with _GEN_LOCK:
         _GEN_JOBS[job_id] = {"status": "running", "created_at": time.monotonic(), "t0": t0, "result": None}
         _prune_gen_jobs_locked()
@@ -2815,6 +2943,12 @@ def _start_3d_job(wf: dict[str, Any], meta: dict[str, Any], t0: float, t0_wall: 
             payload = {"status": "done", "result": res}
         except Exception as exc:
             payload = {"status": "error", "result": {"ok": False, "error": _friendly_error(str(exc))}}
+        finally:
+            for p in to_clean:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
         with _GEN_LOCK:
             entry = _GEN_JOBS.get(job_id)
             if entry is not None:
@@ -2824,6 +2958,594 @@ def _start_3d_job(wf: dict[str, Any], meta: dict[str, Any], t0: float, t0_wall: 
 
     threading.Thread(target=_worker, name=f"gen3d-{job_id}", daemon=True).start()
     return job_id
+
+
+def _parse_safe_int(val: Any, lo: int, hi: int, default: int) -> int:
+    if isinstance(val, bool) or val in (None, ""):
+        return default
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+        return max(lo, min(hi, int(num)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_safe_seed(seed: Any) -> int:
+    if isinstance(seed, bool) or seed in (None, "", -1, "-1"):
+        return random.randint(0, 2**32 - 1)
+    try:
+        s_int = int(seed)
+        return random.randint(0, 2**32 - 1) if s_int < 0 else (s_int % (2**32))
+    except (TypeError, ValueError, OverflowError):
+        return random.randint(0, 2**32 - 1)
+
+
+def _save_mesh_b64(data_str: str, filename: str, input_3d_dir: str) -> tuple[str, str]:
+    """Decode base64 mesh (.glb/.gltf/.obj/.stl) into ComfyUI/input/3d/ and return (rel_for_load3d, abs_path)."""
+    if not isinstance(data_str, str) or not data_str.strip():
+        raise ValueError("模型文件内容为空。")
+    payload = data_str.strip()
+    if payload.startswith("data:"):
+        hdr, sep, rest = payload.partition(",")
+        if not sep or ";base64" not in hdr.lower():
+            raise ValueError("模型 data URI 必须是 base64 编码。")
+        payload = rest
+    payload = re.sub(r"\s+", "", payload)
+    ext = os.path.splitext(str(filename or "upload.glb").strip())[1].lower()
+    if ext not in MESH_UPLOAD_EXTS:
+        raise ValueError("仅支持上传 .glb / .gltf / .obj / .stl 模型文件。")
+    if len(payload) > (MAX_MESH_UPLOAD_BYTES * 4 // 3) + 64:
+        raise ValueError(f"上传模型超过 {MAX_MESH_UPLOAD_BYTES // (1024 * 1024)} MB 限制。")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except Exception as exc:
+        raise ValueError("模型 base64 数据损坏，请重新选择文件。") from exc
+    if not raw:
+        raise ValueError("模型文件内容为空。")
+    if len(raw) > MAX_MESH_UPLOAD_BYTES:
+        raise ValueError(f"上传模型超过 {MAX_MESH_UPLOAD_BYTES // (1024 * 1024)} MB 限制。")
+    if ext == ".glb":
+        if len(raw) < 20 or raw[:4] != b"glTF":
+            raise ValueError("无效的 .glb 文件头（非 glTF 2.0 二进制格式）。")
+        ver, total_len = struct.unpack_from("<II", raw, 4)
+        if ver != 2 or total_len > len(raw) or total_len < 20:
+            raise ValueError("无效或已截断的 glTF 2.0 .glb 文件。")
+    os.makedirs(input_3d_dir, exist_ok=True)
+    fname = f"src_{int(time.time())}_{secrets.token_hex(4)}{ext}"
+    abs_path = os.path.join(input_3d_dir, fname)
+    with open(abs_path, "wb") as f:
+        f.write(raw)
+    return f"3d/{fname}", abs_path
+
+
+def _stage_source_mesh(source_glb: str, comfy_dir: str | None = None) -> tuple[str, str]:
+    """Copy an existing output .glb into ComfyUI/input/3d/ so Load3DAdvanced can load it safely."""
+    base_dir = comfy_dir or COMFY_DIR
+    out_dir = os.path.join(base_dir, "output")
+    src = _resolve_safe_file(out_dir, str(source_glb or "").strip(), GLB_EXTS)
+    if not src:
+        raise ValueError("未找到指定的源 .glb 模型，请先刷新模型列表或重新上传。")
+    in_3d_dir = os.path.join(base_dir, "input", "3d")
+    os.makedirs(in_3d_dir, exist_ok=True)
+    ext = os.path.splitext(src)[1].lower() or ".glb"
+    fname = f"src_{int(time.time())}_{secrets.token_hex(4)}{ext}"
+    dst = os.path.join(in_3d_dir, fname)
+    shutil.copy2(src, dst)
+    return f"3d/{fname}", dst
+
+
+def build_direct3d_v3_workflow(
+    mesh_rel_path: str,
+    views: dict[str, str],
+    stage_max: str = "1536",
+    remesh_res: int = 384,
+    target_faces: int = 200000,
+    steps: int = 15,
+    cfg_override: float = 4.0,
+    bg_remove: bool = True,
+    seed: int | str | None = None,
+    models_info: dict[str, Any] | None = None,
+    nodes_info: dict[str, Any] | None = None,
+    comfy_dir: str | None = None,
+    comfy_url: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    mesh_rel = str(mesh_rel_path or "").strip().replace("\\", "/")
+    if not mesh_rel or not mesh_rel.startswith("3d/") or ".." in mesh_rel.split("/"):
+        raise ValueError("源模型路径非法。")
+    clean_views = {
+        k: str(v).strip()
+        for k, v in (views or {}).items()
+        if k in ("front", "left", "back", "right", "top", "bottom") and v and str(v).strip()
+    }
+    if not clean_views.get("front"):
+        raise ValueError("Direct3D-V3 精修请至少上传「正面」参考图。")
+
+    s_max = str(stage_max or "1536").strip()
+    if s_max not in ("512", "1024", "1536"):
+        s_max = "1536"
+
+    info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
+    s3d = info.get("stack3d") if isinstance(info.get("stack3d"), dict) else discover_3d_stack(comfy_dir=comfy_dir, check_remote=False)
+    d3d = ((s3d.get("pro") or {}).get("direct3d_v3")) or {}
+    files = d3d.get("files") or {}
+    m512 = (files.get("m512") or {}).get("file")
+    m1024 = (files.get("m1024") or {}).get("file")
+    m1536 = (files.get("m1536") or {}).get("file")
+    dino_h = (files.get("dino_h") or {}).get("file")
+    bg_file = (files.get("birefnet_v2") or {}).get("file")
+
+    if not m512 or not dino_h:
+        raise ValueError("未找到 Direct3D-V3 512 或 DINOv3 ViT-H 权重，请先运行 setup_v72_pro3d.sh。")
+    if s_max in ("1024", "1536") and not m1024:
+        raise ValueError("缺少 Direct3D-V3 1024 权重，请先运行 setup_v72_pro3d.sh 或切到 512 档。")
+    if s_max == "1536" and not m1536:
+        raise ValueError("缺少 Direct3D-V3 1536 权重，请先运行 setup_v72_pro3d.sh 或切到 1024 档。")
+
+    nodes = nodes_info if nodes_info is not None else (s3d.get("nodes") or _check_3d_nodes(comfy_url))
+    if not nodes.get("direct3d_v3"):
+        raise ValueError("当前 ComfyUI 缺少 Direct3D-V3 原生节点（需 ComfyUI >= 0.49.0），请先运行 setup_v72_pro3d.sh 升级。")
+
+    use_bg_rm = bool(bg_remove and bg_file and nodes.get("bg_remove"))
+    rm_has_res = bool(nodes.get("rm_has_res")) if "rm_has_res" in nodes else (
+        use_bg_rm and nodes_info is None and _node_supports_input("RemoveBackground", "resolution", comfy_url)
+    )
+
+    eff_remesh = _parse_safe_int(remesh_res, 256, 768, 384)
+    eff_faces = _parse_safe_int(target_faces, 0, 600000, 200000)
+    eff_steps = _parse_safe_int(steps, 6, 30, 15)
+    eff_cfg = _clamp_float(cfg_override, 1.0, 10.0, 4.0)
+    eff_seed = _parse_safe_seed(seed)
+
+    wf: dict[str, Any] = {}
+    seq = 1
+
+    def add(class_type: str, inputs: dict[str, Any]) -> str:
+        nonlocal seq
+        nid = str(seq)
+        seq += 1
+        wf[nid] = {"class_type": class_type, "inputs": inputs}
+        return nid
+
+    load3d_id = add("Load3DAdvanced", {"model_file": mesh_rel, "viewport_state": "", "width": 1024, "height": 1024})
+    comp_id = add("Get3DComponents", {"model_3d": [load3d_id, 0]})
+    clip_id = add("CLIPVisionLoader", {"clip_name": dino_h})
+    bg_model_id = add("LoadBackgroundRemovalModel", {"bg_removal_name": bg_file}) if use_bg_rm else None
+
+    cond_in: dict[str, Any] = {
+        "clip_vision": [clip_id, 0],
+        "resolution": "512",
+        "mesh": [comp_id, 0],
+    }
+    used_views: list[str] = []
+    for slot in ("front", "left", "back", "right", "top", "bottom"):
+        fname = clean_views.get(slot)
+        if not fname:
+            continue
+        ld_id = add("LoadImage", {"image": fname})
+        cond_in[f"{slot}_image"] = [ld_id, 0]
+        if use_bg_rm and bg_model_id is not None:
+            rm_inp: dict[str, Any] = {"bg_removal_model": [bg_model_id, 0], "image": [ld_id, 0]}
+            if rm_has_res:
+                rm_inp["resolution"] = 1024
+            rm_id = add("RemoveBackground", rm_inp)
+            cond_in[f"{slot}_mask"] = [rm_id, 0]
+        used_views.append(slot)
+
+    cond_id = add("Direct3DV3Conditioning", cond_in)
+
+    # Stage 512
+    u512 = add("UNETLoader", {"unet_name": m512, "weight_dtype": "default"})
+    c512 = add("CFGOverride", {"model": [u512, 0], "cfg": eff_cfg, "start_percent": 0.1, "end_percent": 0.9})
+    ks_last = add(
+        "KSampler",
+        {
+            "model": [c512, 0],
+            "positive": [cond_id, 0],
+            "negative": [cond_id, 1],
+            "latent_image": [cond_id, 2],
+            "seed": eff_seed,
+            "steps": eff_steps,
+            "cfg": 1.0,
+            "sampler_name": "lcm",
+            "scheduler": "simple",
+            "denoise": 1.0,
+        },
+    )
+    cond_last = cond_id
+    stages_run = ["512"]
+
+    if s_max in ("1024", "1536") and m1024:
+        u1024 = add("UNETLoader", {"unet_name": m1024, "weight_dtype": "default"})
+        c1024 = add("CFGOverride", {"model": [u1024, 0], "cfg": eff_cfg, "start_percent": 0.1, "end_percent": 0.9})
+        up1024 = add("Direct3DV3UpsampleStage", {"positive": [cond_last, 0], "samples": [ks_last, 0], "resolution": "1024"})
+        ks_last = add(
+            "KSampler",
+            {
+                "model": [c1024, 0],
+                "positive": [up1024, 0],
+                "negative": [up1024, 1],
+                "latent_image": [up1024, 2],
+                "seed": eff_seed,
+                "steps": eff_steps,
+                "cfg": 1.0,
+                "sampler_name": "lcm",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        )
+        cond_last = up1024
+        stages_run.append("1024")
+
+    if s_max == "1536" and m1536:
+        # Skip ModelAttentionBackend("comfy kitchen attention") on AMD ROCm for safety
+        u1536 = add("UNETLoader", {"unet_name": m1536, "weight_dtype": "default"})
+        c1536 = add("CFGOverride", {"model": [u1536, 0], "cfg": eff_cfg, "start_percent": 0.1, "end_percent": 0.9})
+        up1536 = add("Direct3DV3UpsampleStage", {"positive": [cond_last, 0], "samples": [ks_last, 0], "resolution": "1536"})
+        ks_last = add(
+            "KSampler",
+            {
+                "model": [c1536, 0],
+                "positive": [up1536, 0],
+                "negative": [up1536, 1],
+                "latent_image": [up1536, 2],
+                "seed": eff_seed,
+                "steps": eff_steps,
+                "cfg": 1.0,
+                "sampler_name": "lcm",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        )
+        stages_run.append("1536")
+
+    dec_id = add("Direct3DV3Decode", {"samples": [ks_last, 0]})
+    remesh_id = add(
+        "RemeshMesh",
+        {
+            "mesh": [dec_id, 0],
+            "resolution": eff_remesh,
+            "sign_mode": "solid",
+            "sign_mode.fill": 20,
+            "sign_mode.qef": False,
+            "band": 2.5,
+            "project_back": 0,
+            "fix_poles": False,
+            "smooth_iters": 4,
+            "drop_small_components": 0.01,
+            "precluster_max_verts": 20000000,
+        },
+    )
+    out_id = (
+        add("DecimateMesh", {"mesh": [remesh_id, 0], "target_face_count": eff_faces, "placement_mode": "midpoint"})
+        if eff_faces > 0
+        else remesh_id
+    )
+    save_prefix = f"{T3D_OUT_SUBDIR}/direct3d_v3_refine"
+    add("SaveGLB", {"mesh": [out_id, 0], "filename_prefix": save_prefix})
+
+    meta: dict[str, Any] = {
+        "engine": "direct3d_v3",
+        "model": "direct3d_v3",
+        "version": d3d.get("version", ""),
+        "precision": d3d.get("precision", ""),
+        "views": used_views,
+        "stage_max": s_max,
+        "stages_run": stages_run,
+        "remesh_res": eff_remesh,
+        "target_faces": eff_faces,
+        "steps": eff_steps,
+        "cfg_override": eff_cfg,
+        "bg_remove": use_bg_rm,
+        "painted": False,
+        "texture_mode": "mesh",
+        "seed": eff_seed,
+        "save_prefix": save_prefix,
+    }
+    return wf, meta
+
+
+def build_ultratex_workflow(
+    mesh_rel_path: str,
+    views: dict[str, str],
+    orbit_mode: str = "6",
+    render_res: int = 1024,
+    texture_size: int = 4096,
+    pbr_mode: str = "albedo",
+    auto_unwrap: bool = False,
+    fill_unseen: bool = True,
+    blend_exponent: float = 4.0,
+    bg_remove: bool = True,
+    steps_albedo: int = 4,
+    steps_mr: int = 8,
+    use_sparse_attn: bool = False,
+    seed: int | str | None = None,
+    models_info: dict[str, Any] | None = None,
+    nodes_info: dict[str, Any] | None = None,
+    comfy_dir: str | None = None,
+    comfy_url: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    mesh_rel = str(mesh_rel_path or "").strip().replace("\\", "/")
+    if not mesh_rel or not mesh_rel.startswith("3d/") or ".." in mesh_rel.split("/"):
+        raise ValueError("源模型路径非法。")
+    clean_views = {
+        k: str(v).strip()
+        for k, v in (views or {}).items()
+        if k in ("front", "right", "back", "left", "top", "bottom") and v and str(v).strip()
+    }
+    if not clean_views.get("front"):
+        raise ValueError("UltraTex 重绘贴图请至少上传「正面」参考图。")
+
+    orbit_6 = str(orbit_mode or "6").strip() != "4"
+    pmode = str(pbr_mode or "albedo").strip().lower()
+    if pmode not in ("albedo", "pbr"):
+        pmode = "albedo"
+
+    info = models_info if models_info is not None else discover_models(comfy_dir=comfy_dir, check_remote=False)
+    s3d = info.get("stack3d") if isinstance(info.get("stack3d"), dict) else discover_3d_stack(comfy_dir=comfy_dir, check_remote=False)
+    ut = ((s3d.get("pro") or {}).get("ultratex")) or {}
+    files = ut.get("files") or {}
+    base_file = (files.get("base") or {}).get("file")
+    distill_file = (files.get("distill_lora") or {}).get("file")
+    albedo_file = (files.get("albedo_lora") or {}).get("file")
+    mr_file = (files.get("mr_lora") or {}).get("file")
+    empty_file = (files.get("empty_prompt") or {}).get("file")
+    vae_file = (files.get("vae") or {}).get("file")
+    bg_file = (files.get("birefnet") or {}).get("file")
+
+    if not (base_file and distill_file and albedo_file and empty_file and vae_file):
+        raise ValueError("UltraTex 模型不完整，请先运行 setup_v72_pro3d.sh 下载权重。")
+    if pmode == "pbr" and not mr_file:
+        raise ValueError("缺少 UltraTex Metallic/Roughness LoRA，请先运行 setup_v72_pro3d.sh 或切到「二次元纯色 Albedo」。")
+
+    nodes = nodes_info if nodes_info is not None else (s3d.get("nodes") or _check_3d_nodes(comfy_url))
+    if not nodes.get("ultratex"):
+        raise ValueError("当前 ComfyUI 缺少 UltraTex 原生节点（需 ComfyUI >= 0.46.0），请先运行 setup_v72_pro3d.sh 升级。")
+    if auto_unwrap and not nodes.get("unwrap_mesh"):
+        raise ValueError("当前 ComfyUI 缺少 UnwrapMesh 自动展 UV 节点。")
+
+    use_bg_rm = bool(bg_remove and bg_file and nodes.get("bg_remove"))
+    rm_has_res = bool(nodes.get("rm_has_res")) if "rm_has_res" in nodes else (
+        use_bg_rm and nodes_info is None and _node_supports_input("RemoveBackground", "resolution", comfy_url)
+    )
+    apply_sparse = bool(use_sparse_attn and nodes.get("block_sparse_attn"))
+
+    eff_render = _parse_safe_int(render_res, 512, 2048, 1024)
+    if eff_render not in (512, 768, 1024, 1536, 2048):
+        eff_render = 1024
+    eff_tex = _parse_safe_int(texture_size, 1024, 4096, 4096)
+    if eff_tex not in (1024, 2048, 4096):
+        eff_tex = 4096
+    eff_steps_alb = _parse_safe_int(steps_albedo, 2, 20, 4)
+    eff_steps_mr = _parse_safe_int(steps_mr, 2, 24, 8)
+    eff_blend = _clamp_float(blend_exponent, 0.5, 16.0, 4.0)
+    eff_seed = _parse_safe_seed(seed)
+
+    wf: dict[str, Any] = {}
+    seq = 1
+
+    def add(class_type: str, inputs: dict[str, Any]) -> str:
+        nonlocal seq
+        nid = str(seq)
+        seq += 1
+        wf[nid] = {"class_type": class_type, "inputs": inputs}
+        return nid
+
+    load3d_id = add("Load3DAdvanced", {"model_file": mesh_rel, "viewport_state": "", "width": eff_render, "height": eff_render})
+    comp_id = add("Get3DComponents", {"model_3d": [load3d_id, 0]})
+    mesh_ref: list[Any] = [comp_id, 0]
+    if auto_unwrap:
+        unwrap_id = add(
+            "UnwrapMesh",
+            {
+                "mesh": [comp_id, 0],
+                "segmenter": "pec",
+                "resolution": min(eff_tex, 4096),
+                "padding": 1,
+                "weld_distance": 0.0002,
+            },
+        )
+        mesh_ref = [unwrap_id, 0]
+
+    orbit_id = add(
+        "CreateCameraOrbit",
+        {
+            "camera_info": mesh_ref,
+            "count": 4,
+            "yaw": 360.0,
+            "pitch": 0.0,
+            "poles": "top and bottom" if orbit_6 else "none",
+        },
+    )
+    render_id = add(
+        "RenderMesh",
+        {
+            "mesh": mesh_ref,
+            "mode": "world normal",
+            "width": eff_render,
+            "height": eff_render,
+            "background": "#ffffff",
+            "camera_info": [orbit_id, 0],
+        },
+    )
+
+    front_ld = add("LoadImage", {"image": clean_views["front"]})
+    front_pad = add(
+        "ResizeAndPadImage",
+        {
+            "image": [front_ld, 0],
+            "target_width": eff_render,
+            "target_height": eff_render,
+            "padding_color": "white",
+            "interpolation": "area",
+        },
+    )
+    ut_cond_in: dict[str, Any] = {}
+    if use_bg_rm:
+        bg_model_id = add("LoadBackgroundRemovalModel", {"bg_removal_name": bg_file})
+        rm_inp: dict[str, Any] = {"bg_removal_model": [bg_model_id, 0], "image": [front_pad, 0]}
+        if rm_has_res:
+            rm_inp["resolution"] = 1024
+        rm_id = add("RemoveBackground", rm_inp)
+        ut_cond_in["reference_mask"] = [rm_id, 0]
+
+    allowed_extras = ("right", "back", "left", "top", "bottom") if orbit_6 else ("right", "back", "left")
+    extra_used: list[str] = []
+    extra_links: dict[str, Any] = {}
+    for slot in allowed_extras:
+        fname = clean_views.get(slot)
+        if not fname:
+            continue
+        ld_e = add("LoadImage", {"image": fname})
+        pad_e = add(
+            "ResizeAndPadImage",
+            {
+                "image": [ld_e, 0],
+                "target_width": eff_render,
+                "target_height": eff_render,
+                "padding_color": "white",
+                "interpolation": "area",
+            },
+        )
+        extra_links[f"extra_views.{slot}"] = [pad_e, 0]
+        extra_used.append(slot)
+
+    cond_ld = add("ConditioningLoader", {"conditioning_name": empty_file})
+    vae_id = add("VAELoader", {"vae_name": vae_file})
+    ut_cond_in.update(
+        {
+            "conditioning": [cond_ld, 0],
+            "vae": [vae_id, 0],
+            "normals": [render_id, 0],
+            "masks": [render_id, 1],
+            "reference": [front_pad, 0],
+            "extra_views": "on" if extra_used else "off",
+        }
+    )
+    ut_cond_in.update(extra_links)
+    ut_cond_id = add("UltraTexConditioning", ut_cond_in)
+
+    lat_id = add(
+        "EmptyFlux2LatentImage",
+        {"width": eff_render, "height": eff_render, "batch_size": 6 if orbit_6 else 4},
+    )
+
+    unet_id = add("UNETLoader", {"unet_name": base_file, "weight_dtype": "default"})
+    base_model_ref: list[Any] = [unet_id, 0]
+    if apply_sparse:
+        sparse_id = add(
+            "BlockSparseAttention",
+            {
+                "model": [unet_id, 0],
+                "selection": "spark-attn",
+                "selection.keep_percent": 20.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "",
+                "min_tokens": 12288,
+            },
+        )
+        base_model_ref = [sparse_id, 0]
+
+    # Albedo pass (distill 0.5 + albedo 1.0, 4 steps)
+    distill_id = add("LoraLoaderModelOnly", {"model": base_model_ref, "lora_name": distill_file, "strength_model": 0.5})
+    alb_lora_id = add("LoraLoaderModelOnly", {"model": [distill_id, 0], "lora_name": albedo_file, "strength_model": 1.0})
+    ks_alb = add(
+        "KSampler",
+        {
+            "model": [alb_lora_id, 0],
+            "positive": [ut_cond_id, 0],
+            "negative": [ut_cond_id, 0],
+            "latent_image": [lat_id, 0],
+            "seed": eff_seed,
+            "steps": eff_steps_alb,
+            "cfg": 1.0,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+        },
+    )
+    dec_alb = add("VAEDecode", {"samples": [ks_alb, 0], "vae": [vae_id, 0]})
+    bake_alb = add(
+        "BakeTextureFromViews",
+        {
+            "mesh": mesh_ref,
+            "images": [dec_alb, 0],
+            "camera_info": [orbit_id, 0],
+            "resolution": eff_tex,
+            "blend_exponent": eff_blend,
+            "fill_unseen": bool(fill_unseen),
+        },
+    )
+
+    if pmode == "pbr" and mr_file:
+        mr_lora_id = add("LoraLoaderModelOnly", {"model": base_model_ref, "lora_name": mr_file, "strength_model": 1.0})
+        ks_mr = add(
+            "KSampler",
+            {
+                "model": [mr_lora_id, 0],
+                "positive": [ut_cond_id, 0],
+                "negative": [ut_cond_id, 0],
+                "latent_image": [lat_id, 0],
+                "seed": (eff_seed + 3) % (2**32),
+                "steps": eff_steps_mr,
+                "cfg": 1.0,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        )
+        dec_mr = add("VAEDecode", {"samples": [ks_mr, 0], "vae": [vae_id, 0]})
+        bake_mr = add(
+            "BakeTextureFromViews",
+            {
+                "mesh": mesh_ref,
+                "images": [dec_mr, 0],
+                "camera_info": [orbit_id, 0],
+                "resolution": eff_tex,
+                "blend_exponent": eff_blend,
+                "fill_unseen": bool(fill_unseen),
+            },
+        )
+        split_mr = add("SplitImageChannels", {"image": [bake_mr, 0]})
+        apply_id = add(
+            "ApplyTextureToMesh",
+            {
+                "mesh": mesh_ref,
+                "base_color": [bake_alb, 0],
+                "roughness": [split_mr, 1],
+                "metallic": [split_mr, 2],
+            },
+        )
+        save_prefix = f"{T3D_OUT_SUBDIR}/ultratex_pbr"
+    else:
+        apply_id = add("ApplyTextureToMesh", {"mesh": mesh_ref, "base_color": [bake_alb, 0]})
+        save_prefix = f"{T3D_OUT_SUBDIR}/ultratex_albedo"
+
+    add("SaveGLB", {"mesh": [apply_id, 0], "filename_prefix": save_prefix})
+
+    meta: dict[str, Any] = {
+        "engine": "ultratex",
+        "model": "ultratex",
+        "precision": ut.get("precision", ""),
+        "views": ["front"] + extra_used,
+        "orbit_views": 6 if orbit_6 else 4,
+        "render_res": eff_render,
+        "texture_size": eff_tex,
+        "pbr_mode": pmode,
+        "auto_unwrap": bool(auto_unwrap),
+        "fill_unseen": bool(fill_unseen),
+        "bg_remove": use_bg_rm,
+        "sparse_attn": apply_sparse,
+        "steps_albedo": eff_steps_alb,
+        "steps_mr": eff_steps_mr if pmode == "pbr" else 0,
+        "painted": True,
+        "texture_mode": "ultratex",
+        "seed": eff_seed,
+        "save_prefix": save_prefix,
+    }
+    return wf, meta
 
 
 # ---------------------------------------------------------------------------
@@ -4112,7 +4834,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v7.1 · 登录</title>
+<title>Latent Mini v7.2 · 登录</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--r:16px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -4131,7 +4853,7 @@ button:disabled{opacity:.6}
 </head>
 <body>
 <form class="box" id="loginForm">
-  <div class="brand">Latent Mini <span class="ver">v7.1</span></div>
+  <div class="brand">Latent Mini <span class="ver">v7.2</span></div>
   <div class="sub">请输入访问密码以进入工作台</div>
   <input id="pw" name="password" type="password" placeholder="访问密码" autocomplete="current-password" required autofocus>
   <button id="subBtn" type="submit">进入工作台</button>
@@ -4159,7 +4881,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>Latent Mini v7.1 · 3D 工坊</title>
+<title>Latent Mini v7.2 · 3D 工坊</title>
 <style>
 :root{--bg:#0b0d12;--card:#131722;--card2:#191f2e;--line:rgba(255,255,255,.09);--txt:#eef2ff;--mut:#8d99b3;--acc:#7c8cff;--acc2:#5a6dff;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--r:14px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -4306,13 +5028,22 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
 .m3d-single-grid{display:grid;grid-template-columns:1fr;gap:8px;margin-top:9px;max-width:220px}
 .m3d-single-grid .edit-slot{aspect-ratio:1/1}
 .m3d-row-btn{min-height:34px;padding:0 10px;font-size:12px}
+.m3d-mode-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}
+.m3d-mode-tabs button{min-height:42px;border-radius:11px;border:1px solid var(--line);background:rgba(15,19,30,.75);color:var(--mut);font-weight:700;font-size:12.5px;cursor:pointer;padding:4px 6px;display:flex;align-items:center;justify-content:center;gap:4px;transition:border-color .15s,background .15s,color .15s}
+.m3d-mode-tabs button.active{border-color:var(--acc);background:linear-gradient(180deg,rgba(124,140,255,.28),rgba(56,189,248,.12));color:#fff}
+.m3d-pro-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:8px}
+@media(min-width:560px){.m3d-pro-grid{grid-template-columns:repeat(5,1fr)}}
+.m3d-src-row{display:flex;flex-direction:column;gap:7px}
+.m3d-src-row select{width:100%}
+.m3d-src-meta{font-size:11.5px;color:#cbd5f5;word-break:break-all}
+.m3d-handoff{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:0 0 8px}
 
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="hdr">
-    <div class="brand">Latent Mini <span class="ver">v7.1</span></div>
+    <div class="brand">Latent Mini <span class="ver">v7.2</span></div>
     <div class="hdr-r">
       <button class="conn" id="connBtn" type="button"><span class="dot" id="connDot"></span><span id="connTxt">检查中...</span></button>
       <button class="btn-sm __AUTH_BTN_CLS__" id="logoutBtn" type="button" style="min-height:34px;border-radius:99px;font-size:12px">退出</button>
@@ -4659,8 +5390,23 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
     <div class="msg" id="m3dMsg"></div>
     <section class="card m3d-hero">
       <div class="lbl">🧊 3D 建模工坊 <span class="sub" id="m3dComfyVer">检测版本中...</span> <button class="btn-sm" id="m3dRefreshBtn" type="button" style="min-height:30px;padding:0 10px;font-size:12px">刷新状态</button></div>
-      <div style="font-size:12px;color:#cfd7ec">48GB 满血 BF16 管线：<b>Pixal3D 多视图 / 单图</b> · <b>TRELLIS.2 (MIT 可商用)</b> · <b>Hunyuan3D-2.1 Paint 重上色</b>，直出 <b>.glb</b> 进 Godot / Blender！</div>
-      <div class="m3d-eng-grid" id="m3dEngGrid">
+      <div style="font-size:12px;color:#cfd7ec">48GB 满血管线：<b>Pixal3D / TRELLIS.2 建模</b> → <b>Direct3D-V3 1.1 几何精修</b> → <b>UltraTex 2K/4K 重绘贴图</b>，直出 <b>.glb</b>！</div>
+      <div class="m3d-mode-tabs" id="m3dModeTabs">
+        <button type="button" class="active" data-mode="gen">🏗️ 建模</button>
+        <button type="button" data-mode="refine">💎 精修 · V3</button>
+        <button type="button" data-mode="retex">🎨 重绘 · UltraTex</button>
+      </div>
+      <div class="badges" style="margin-top:8px">
+        <span class="badge" id="m3dBdgD3d"><span class="dot" id="m3dDotD3d"></span><span id="m3dTxtD3d">Direct3D-V3 检测中</span></span>
+        <span class="badge" id="m3dBdgUt"><span class="dot" id="m3dDotUt"></span><span id="m3dTxtUt">UltraTex 检测中</span></span>
+        <span class="badge" id="m3dDiskBdg">可用 --</span>
+      </div>
+    </section>
+
+    <div id="m3dPanelGen">
+    <section class="card">
+      <div class="lbl">选择建模引擎 <span class="sub">先出雏形或白模</span></div>
+      <div class="m3d-eng-grid" id="m3dEngGrid" style="margin-top:4px">
         <button type="button" class="m3d-eng active" data-eng="pixal3d_mv">
           <span class="m3d-eng-t">👑 Pixal3D 多图</span>
           <span class="m3d-eng-s"><span class="dot" id="m3dDotP3dMv"></span><span id="m3dStP3dMv">检测中</span></span>
@@ -4686,7 +5432,6 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
         <span class="badge" id="m3dBdgShared"><span class="dot" id="m3dDotShared"></span><span id="m3dTxtShared">共享VAE/DINOv3 检测中</span></span>
         <span class="badge" id="m3dBdgBg"><span class="dot" id="m3dDotBg"></span><span id="m3dTxtBg">BiRefNet 抠图检测中</span></span>
         <span class="badge" id="m3dBdgPaint"><span class="dot" id="m3dDotPaint"></span><span id="m3dTxtPaint">Paint 重上色检测中</span></span>
-        <span class="badge" id="m3dDiskBdg">可用 --</span>
       </div>
       <div class="tip soft show" id="m3dEngHint" style="margin-top:8px">👑 <b>Pixal3D 多视图</b>：上传前/侧/背/右视角或三视图长图，正背面一致性最强（学术/非商用许可，正式商用请切 <b>TRELLIS.2</b>）。</div>
       <div id="m3dDlWrap" class="hidden" style="margin-top:9px">
@@ -4770,6 +5515,111 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
     </section>
 
     <button class="gen-btn" id="m3dGenBtn" type="button">👑 生成 Pixal3D 多视图 3D (.glb)</button>
+    </div>
+
+    <div id="m3dPanelRefine" class="hidden">
+      <section class="card">
+        <div class="lbl">💎 Direct3D-V3 1.1 几何精修 <span class="badge ok">MIT 可商用</span></div>
+        <div class="tip soft show" id="m3dD3dHint">对已有粗模做 <b>512 → 1024 → 1536</b> 级联体素精修（雕刻脸部、刘海、裙边与衣褶）。<b>输出为无贴图白模</b>，精修后点「🎨 重绘」用 UltraTex 上色即可！</div>
+        <div class="field"><label>① 选择要精修的模型（优先直接选已有 .glb，无需重新上传）</label>
+          <div class="m3d-src-row">
+            <select id="m3dRefSrcSel"><option value="">-- 请选择服务器已有 .glb --</option></select>
+            <label class="file-btn" style="justify-content:center;min-height:40px">📂 或上传本地 .glb / .obj / .stl（≤32 MB）<input type="file" id="m3dRefFileInput" accept=".glb,.gltf,.obj,.stl"></label>
+            <div class="m3d-src-meta" id="m3dRefSrcMeta">未选择本地文件（将使用上方下拉选中的模型）</div>
+          </div>
+        </div>
+        <div class="lbl" style="margin-top:12px">② 参考图 <span class="sub">至少传「正面」· 建议用同角度白底图</span></div>
+        <div class="m3d-pro-grid" id="m3dRefViewGrid"></div>
+        <label class="chk-row" style="margin-top:9px"><input type="checkbox" id="m3dRefBgRemove" checked> ✂️ 自动抠图去背景 (BiRefNet v2)</label>
+        <div class="grid2" style="margin-top:9px">
+          <div class="field" style="margin-top:0"><label>精修最高精度</label>
+            <select id="m3dRefStage">
+              <option value="512">512 (快速测试)</option>
+              <option value="1024">1024 (均衡清晰)</option>
+              <option value="1536" selected>1536 (满血推荐·约35G显存)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-top:0"><label>目标面数 (Decimate)</label>
+            <select id="m3dRefFaces">
+              <option value="100000">100000 (游戏轻量)</option>
+              <option value="200000" selected>200000 (二次元精模)</option>
+              <option value="360000">360000 (官方高精)</option>
+              <option value="0">0 (保留全部面)</option>
+            </select>
+          </div>
+        </div>
+        <details style="margin-top:9px"><summary>高级参数</summary>
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>Remesh 分辨率</label><select id="m3dRefRemesh"><option value="256">256 (极快)</option><option value="384" selected>384 (官方默认)</option><option value="512">512 (更锐)</option><option value="768">768 (超精细·慢)</option></select></div>
+            <div class="field" style="margin-top:0"><label>每阶段步数 (6~30)</label><input type="number" id="m3dRefSteps" min="6" max="30" value="15"></div>
+          </div>
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>CFG Override</label><input type="number" id="m3dRefCfg" min="1" max="10" step="0.5" value="4"></div>
+            <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dRefSeed" value="2026"></div>
+          </div>
+        </details>
+      </section>
+      <button class="gen-btn" id="m3dRefRunBtn" type="button">💎 启动 Direct3D-V3 1.1 几何精修 (.glb)</button>
+    </div>
+
+    <div id="m3dPanelRetex" class="hidden">
+      <section class="card">
+        <div class="lbl">🎨 UltraTex 2K/4K 重绘贴图 <span class="badge warn">FLUX 非商用权重</span></div>
+        <div class="tip soft show" id="m3dUtHint">基于 <b>FLUX.2 Klein 9B</b> 对已有模型做 6 视角世界法线重绘并烘焙 <b>2K / 4K</b> 贴图！二次元强烈推荐选<b>「纯色 Albedo」</b>（干净不脏、速度快一倍）。</div>
+        <div class="field"><label>① 选择要重绘贴图的模型</label>
+          <div class="m3d-src-row">
+            <select id="m3dUtSrcSel"><option value="">-- 请选择服务器已有 .glb --</option></select>
+            <label class="file-btn" style="justify-content:center;min-height:40px">📂 或上传本地 .glb / .obj / .stl（≤32 MB）<input type="file" id="m3dUtFileInput" accept=".glb,.gltf,.obj,.stl"></label>
+            <div class="m3d-src-meta" id="m3dUtSrcMeta">未选择本地文件（将使用上方下拉选中的模型）</div>
+          </div>
+        </div>
+        <div class="lbl" style="margin-top:12px">② 贴图参考图 <span class="sub">至少传「正面」· 补传侧/背面更准</span></div>
+        <div class="m3d-pro-grid" id="m3dUtViewGrid"></div>
+        <label class="chk-row" style="margin-top:9px"><input type="checkbox" id="m3dUtAutoUnwrap"> 🧵 自动重展 UV（Direct3D-V3 精修白模/无 UV 模型必勾）</label>
+        <label class="chk-row" style="margin-top:5px"><input type="checkbox" id="m3dUtBgRemove" checked> ✂️ 自动抠图去背景 (BiRefNet)</label>
+        <div class="grid2" style="margin-top:9px">
+          <div class="field" style="margin-top:0"><label>贴图模式</label>
+            <select id="m3dUtMode">
+              <option value="albedo" selected>✨ 纯色 Albedo (二次元推荐)</option>
+              <option value="pbr">💎 全套 PBR (Albedo + M/R)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-top:0"><label>烘焙贴图分辨率</label>
+            <select id="m3dUtTexSize">
+              <option value="2048">2048 (轻量快)</option>
+              <option value="4096" selected>4096 (超清推荐)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:6px">
+          <div class="field" style="margin-top:0"><label>重绘视角数</label>
+            <select id="m3dUtOrbit">
+              <option value="6" selected>6 视角 (四面+顶底·推荐)</option>
+              <option value="4">4 视角 (仅四面·更省显存)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-top:0"><label>渲染单视角分辨率</label>
+            <select id="m3dUtRenderRes">
+              <option value="768">768 (省显存稳妥)</option>
+              <option value="1024" selected>1024 (官方默认推荐)</option>
+            </select>
+          </div>
+        </div>
+        <details style="margin-top:9px"><summary>高级参数</summary>
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>Albedo 步数</label><input type="number" id="m3dUtStepsAlb" min="2" max="20" value="4"></div>
+            <div class="field" style="margin-top:0"><label>M/R 步数</label><input type="number" id="m3dUtStepsMr" min="2" max="24" value="8"></div>
+          </div>
+          <div class="grid2" style="margin-top:6px">
+            <div class="field" style="margin-top:0"><label>融合锐度 (blend)</label><input type="number" id="m3dUtBlend" min="0.5" max="16" step="0.5" value="4"></div>
+            <div class="field" style="margin-top:0"><label>Seed (-1 随机)</label><input type="number" id="m3dUtSeed" value="1"></div>
+          </div>
+          <label class="chk-row" style="margin-top:7px"><input type="checkbox" id="m3dUtFillUnseen" checked> 填充视角盲区（fill_unseen）</label>
+          <label class="chk-row" style="margin-top:5px"><input type="checkbox" id="m3dUtSparse"> 实验：启用 BlockSparse 加速（N卡专用，R卡慎开）</label>
+        </details>
+      </section>
+      <button class="gen-btn" id="m3dUtRunBtn" type="button">🎨 启动 UltraTex 2K/4K 重绘贴图 (.glb)</button>
+    </div>
 
     <section class="card hidden" id="m3dResCard">
       <div class="lbl"><span id="m3dResTitle">👁️ 3D 交互预览</span> <span class="badge ok" id="m3dResSize">--</span></div>
@@ -4788,6 +5638,10 @@ details>summary::-webkit-details-marker{display:none}details>summary:after{conte
         <button type="button" class="active" data-vm="pbr">💡 PBR 光照</button>
         <button type="button" data-vm="unlit">☀️ Unlit 纯色</button>
         <button type="button" data-vm="clay">🗿 白模检视</button>
+      </div>
+      <div class="m3d-handoff">
+        <button class="btn-sm" id="m3dSendRefineBtn" type="button">💎 拿去 V3 精修</button>
+        <button class="btn-sm" id="m3dSendRetexBtn" type="button">🎨 拿去 UltraTex 重绘</button>
       </div>
       <div class="m3d-viewer-ctrl">
         <button class="btn-sm" id="m3dAutoRotBtn" type="button">🔄 自动旋转: 开</button>
@@ -4851,7 +5705,8 @@ const state = {
   },
   refB64: null, refOutput: null, mossEditRefs: [null, null, null, null], mossEditFast: false, mossEditDlTimer: null, lastFile: null, modalFile: null, timer: null,
   m3dViews: { front: null, left: null, back: null, right: null }, m3dEngine: "pixal3d_mv", m3dTexMode: "native", m3dQuality: "hq", m3dHy3dQuality: "std",
-  m3dStack: null, m3dAutoRot: true, m3dViewMode: "pbr", m3dCurrentBaseUrl: "", m3dViewerLocal: false, m3dViewerPromise: null, m3dPreviewSeq: 0, m3dLastGridEng: "", m3dCurrentUrl: "", m3dDlTimer: null, m3dTimer: null,
+  m3dStack: null, m3dAutoRot: true, m3dViewMode: "pbr", m3dCurrentBaseUrl: "", m3dCurrentName: "", m3dViewerLocal: false, m3dViewerPromise: null, m3dPreviewSeq: 0, m3dLastGridEng: "", m3dCurrentUrl: "", m3dDlTimer: null, m3dTimer: null,
+  m3dMode: "gen", m3dBusy: false, m3dFiles: [], m3dRefViews: { front: null, left: null, back: null, right: null, top: null }, m3dUtViews: { front: null, right: null, back: null, left: null, top: null }, m3dRefUpload: null, m3dUtUpload: null,
   loraSource: "civitai", loraPollTimer: null, delConfirm: null, delTimer: null,
   trJobId: "", trImages: [], trCaptionMode: "nl", trParamMode: "auto", trRecommended: null,
   trPollTimer: null, trDelJobConfirm: false, trDelJobTimer: null, trLastExported: "",
@@ -6318,6 +7173,7 @@ async function open3dPreview(item, keepMode = false) {
   $("m3dResDl").href = item.url;
   $("m3dResDl").download = item.filename || "model.glb";
   state.m3dCurrentBaseUrl = item.url;
+  state.m3dCurrentName = item.name || item.filename || "";
   const vm = state.m3dViewMode || "pbr";
   state.m3dCurrentUrl = build3dPreviewUrl(item.url, vm);
   sync3dViewModeBtns();
@@ -6371,7 +7227,7 @@ $("m3dViewModeSeg").onclick = e => {
     mv.setAttribute("shadow-intensity", vm === "unlit" ? "0" : (vm === "clay" ? "0.6" : "0.85"));
     mv.setAttribute("src", nextUrl);
   } else if (state.m3dCurrentBaseUrl) {
-    open3dPreview({ url: state.m3dCurrentBaseUrl, filename: $("m3dResName").textContent || "model.glb", size: 0, tags: [] }, true);
+    open3dPreview({ url: state.m3dCurrentBaseUrl, name: state.m3dCurrentName, filename: $("m3dResName").textContent || "model.glb", size: 0, tags: [] }, true);
   }
 };
 $("m3dAutoRotBtn").onclick = () => {
@@ -6459,9 +7315,13 @@ function render3dList(files) {
     info.appendChild(nm); info.appendChild(sub);
     const acts = document.createElement("div"); acts.className = "lora-acts";
     const pv = document.createElement("button"); pv.type = "button"; pv.className = "btn-sm m3d-row-btn"; pv.textContent = "👁️ 预览";
-    pv.onclick = () => open3dPreview({ url: it.url, filename: it.filename, size: it.size, tags: [fmtSize(it.size)] });
+    pv.onclick = () => open3dPreview({ url: it.url, name: it.name, filename: it.filename, size: it.size, tags: [fmtSize(it.size)] });
+    const rf = document.createElement("button"); rf.type = "button"; rf.className = "btn-sm m3d-row-btn"; rf.textContent = "💎 精修";
+    rf.onclick = () => handoff3dModel(it.name, "refine");
+    const rt = document.createElement("button"); rt.type = "button"; rt.className = "btn-sm m3d-row-btn"; rt.textContent = "🎨 重绘";
+    rt.onclick = () => handoff3dModel(it.name, "retex");
     const dl = document.createElement("a"); dl.className = "btn-sm pri m3d-row-btn"; dl.href = it.url; dl.download = it.filename; dl.textContent = "⬇️ 下载";
-    acts.appendChild(pv); acts.appendChild(dl);
+    acts.appendChild(pv); acts.appendChild(rf); acts.appendChild(rt); acts.appendChild(dl);
     row.appendChild(info); row.appendChild(acts);
     box.appendChild(row);
   });
@@ -6607,8 +7467,29 @@ async function load3dList(silent = false) {
     $("m3dBdgPaint").className = "badge " + (pOk ? "ok" : (nodesOnline ? "warn" : ""));
     $("m3dTxtPaint").textContent = pOk ? "Paint 重上色就绪" : (nodesOnline ? "缺 Paint 插件" : "Paint 待检测");
     $("m3dDiskBdg").textContent = "可用 " + (Number.isFinite(Number(d.disk_free_gb)) ? Number(d.disk_free_gb).toFixed(1) + " GB" : "--");
+    const pro = s3d.pro || {};
+    const d3d = pro.direct3d_v3 || null;
+    const ut = pro.ultratex || null;
+    const d3dOk = !!(d3d && d3d.usable);
+    $("m3dDotD3d").className = d3dOk ? "dot ok" : (d3d && d3d.ready && nodesOnline ? "dot warn" : "dot");
+    $("m3dBdgD3d").className = "badge " + (d3dOk ? "ok" : (d3d && d3d.ready && nodesOnline ? "warn" : ""));
+    $("m3dTxtD3d").textContent = d3dOk ? ("V3 " + (d3d.version || "") + " " + String(d3d.precision || "").toUpperCase()).trim() + " 就绪" : (d3d && d3d.ready ? "V3 缺节点" : "V3 未部署");
+    const utOk = !!(ut && ut.usable);
+    $("m3dDotUt").className = utOk ? "dot ok" : (ut && ut.ready && nodesOnline ? "dot warn" : "dot");
+    $("m3dBdgUt").className = "badge " + (utOk ? "ok" : (ut && ut.ready && nodesOnline ? "warn" : ""));
+    $("m3dTxtUt").textContent = utOk ? ("UltraTex " + String(ut.precision || "").toUpperCase()).trim() + " 就绪" : (ut && ut.ready ? "UltraTex 缺节点" : "UltraTex 未部署");
+    if ($("m3dD3dHint")) {
+      const baseD3 = "对已有粗模做 512 → 1024 → 1536 级联体素精修（雕刻脸部、刘海、裙边与衣褶）。输出为无贴图白模，精修后点「🎨 重绘」用 UltraTex 上色即可！";
+      $("m3dD3dHint").textContent = (d3d && d3d.missing && d3d.missing.length) ? (baseD3 + " ⚠️ 当前缺少：" + d3d.missing.join("、") + "（运行 setup_v72_pro3d.sh 部署）") : baseD3;
+    }
+    if ($("m3dUtHint")) {
+      const baseUt = "基于 FLUX.2 Klein 9B 对已有模型做世界法线重绘并烘焙 2K/4K 贴图！二次元推荐「纯色 Albedo」（干净不脏、速度快一倍）。";
+      $("m3dUtHint").textContent = (ut && ut.missing && ut.missing.length) ? (baseUt + " ⚠️ 当前缺少：" + ut.missing.join("、") + "（运行 setup_v72_pro3d.sh 部署）") : baseUt;
+    }
+    state.m3dFiles = d.files || [];
+    syncProSrcSelects(state.m3dFiles);
     syncM3dEngineUI(true);
-    render3dList(d.files || []);
+    render3dList(state.m3dFiles);
     update3dTaskUI(d.tasks || []);
   } catch (e) {
     if (!silent) show3dMsg("加载 3D 状态失败：" + e.message, "err");
@@ -6684,7 +7565,11 @@ $("m3dPresetPills").onclick = e => {
   const el = $(id);
   if (el) el.onchange = () => syncM3dPresetBadge("自定义");
 });
+function set3dBtnsDisabled(disabled) {
+  ["m3dGenBtn", "m3dRefRunBtn", "m3dUtRunBtn"].forEach(id => { const el = $(id); if (el) el.disabled = !!disabled; });
+}
 $("m3dGenBtn").onclick = async () => {
+  if (state.m3dBusy) { show3dMsg("当前已有 3D 任务在运行中，请等待完成再启动下一个～", "err"); return; }
   show3dMsg("");
   const eng = state.m3dEngine;
   const engMeta = M3D_ENG_META[eng] || M3D_ENG_META.pixal3d_mv;
@@ -6692,7 +7577,9 @@ $("m3dGenBtn").onclick = async () => {
   const isLegacy = eng === "hy3d_mv";
   const btn = $("m3dGenBtn"), t0 = Date.now();
   const labelRun = isLegacy ? ($("m3dPaintToggle").checked ? "建模+上色中... " : "建模中... ") : (state.m3dTexMode === "mesh" ? "建模白模中... " : "3D 建模+贴图中... ");
-  btn.disabled = true; btn.textContent = labelRun + "0s";
+  state.m3dBusy = true;
+  set3dBtnsDisabled(true); btn.textContent = labelRun + "0s";
+  if (state.m3dTimer) clearInterval(state.m3dTimer);
   state.m3dTimer = setInterval(() => { btn.textContent = labelRun + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
   try {
     const views = {};
@@ -6770,15 +7657,263 @@ $("m3dGenBtn").onclick = async () => {
     if (d.target_faces > 0) tags.push(d.target_faces + " 面");
     tags.push("Seed " + d.seed, d.elapsed + "s");
     show3dMsg("3D 模型生成成功！已自动加载下方预览，也可直接下载 .glb～", "ok");
-    await open3dPreview({ url: d.url, filename: d.filename || "model.glb", size: d.size || 0, tags });
+    await open3dPreview({ url: d.url, name: d.name, filename: d.filename || "model.glb", size: d.size || 0, tags });
     load3dList(true);
   } catch (e) {
     show3dMsg("请求失败：" + e.message, "err");
   } finally {
-    clearInterval(state.m3dTimer); btn.disabled = false; syncM3dTexUI();
+    if (state.m3dTimer) { clearInterval(state.m3dTimer); state.m3dTimer = null; }
+    state.m3dBusy = false; set3dBtnsDisabled(false); syncM3dTexUI();
   }
 };
-renderMossEditGrid(); syncUI(); syncM3dEngineUI(); switchView(state.defaultView || "3d"); loadModels(); loadGallery();
+const PRO_VIEW_SLOTS = [
+  { key: "front", label: "正面" },
+  { key: "left", label: "左侧" },
+  { key: "back", label: "背面" },
+  { key: "right", label: "右侧" },
+  { key: "top", label: "顶视" }
+];
+function switch3dMode(mode) {
+  const m = (mode === "refine" || mode === "retex") ? mode : "gen";
+  state.m3dMode = m;
+  document.querySelectorAll("#m3dModeTabs button").forEach(b => b.classList.toggle("active", b.dataset.mode === m));
+  $("m3dPanelGen").classList.toggle("hidden", m !== "gen");
+  $("m3dPanelRefine").classList.toggle("hidden", m !== "refine");
+  $("m3dPanelRetex").classList.toggle("hidden", m !== "retex");
+  if (m === "refine") {
+    if (!state.m3dRefViews.front && state.m3dViews.front) state.m3dRefViews.front = state.m3dViews.front;
+    renderProViewGrid("m3dRefViewGrid", state.m3dRefViews);
+  } else if (m === "retex") {
+    if (!state.m3dUtViews.front && state.m3dViews.front) state.m3dUtViews.front = state.m3dViews.front;
+    renderProViewGrid("m3dUtViewGrid", state.m3dUtViews);
+  }
+  show3dMsg("");
+}
+function syncProSrcMeta(selId) {
+  const sel = $(selId); if (!sel) return;
+  const v = sel.value;
+  if (selId === "m3dRefSrcSel") {
+    if (!state.m3dRefUpload && $("m3dRefSrcMeta")) $("m3dRefSrcMeta").textContent = v ? ("已选服务器模型：" + v) : "未选择本地文件";
+  } else {
+    if (!state.m3dUtUpload && $("m3dUtSrcMeta")) $("m3dUtSrcMeta").textContent = v ? ("已选服务器模型：" + v) : "未选择本地文件";
+    if (!state.m3dUtUpload && v && $("m3dUtAutoUnwrap")) {
+      const low = v.toLowerCase();
+      $("m3dUtAutoUnwrap").checked = low.includes("direct3d") || low.includes("_mesh");
+    }
+  }
+}
+function syncProSrcSelects(files) {
+  const list = files || [];
+  ["m3dRefSrcSel", "m3dUtSrcSel"].forEach(id => {
+    const sel = $(id); if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = ""; def.textContent = list.length ? "-- 请选择服务器已有 .glb --" : "-- 暂无服务器 .glb（可下方上传） --";
+    sel.appendChild(def);
+    list.forEach(it => {
+      const opt = document.createElement("option");
+      opt.value = it.name;
+      opt.textContent = it.filename + " (" + fmtSize(it.size) + ")";
+      sel.appendChild(opt);
+    });
+    if (prev && list.some(x => x.name === prev)) sel.value = prev;
+    else if (!prev && list.length) sel.value = list[0].name;
+    syncProSrcMeta(id);
+  });
+}
+function renderProViewGrid(gridId, viewObj) {
+  const grid = $(gridId); if (!grid) return;
+  grid.innerHTML = "";
+  PRO_VIEW_SLOTS.forEach(s => {
+    const dataUrl = viewObj[s.key];
+    const slot = document.createElement("div");
+    slot.className = "edit-slot" + (dataUrl ? " filled" : "");
+    const tag = document.createElement("span");
+    tag.className = "edit-tag"; tag.textContent = s.label;
+    slot.appendChild(tag);
+    if (dataUrl) {
+      const im = document.createElement("img");
+      im.src = dataUrl; im.alt = s.label;
+      slot.appendChild(im);
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "edit-del"; del.textContent = "×";
+      del.onclick = ev => { ev.preventDefault(); ev.stopPropagation(); viewObj[s.key] = null; renderProViewGrid(gridId, viewObj); };
+      slot.appendChild(del);
+    } else {
+      const plus = document.createElement("span"); plus.className = "edit-plus"; plus.textContent = "+";
+      const hint = document.createElement("span"); hint.textContent = s.key === "front" ? "必传" : "可选"; hint.style.fontSize = "10.5px";
+      slot.appendChild(plus); slot.appendChild(hint);
+    }
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = "image/*";
+    inp.onchange = async ev => {
+      const f = ev.target.files && ev.target.files[0]; if (!f) return;
+      try {
+        const im = await loadImageFromFile(f);
+        viewObj[s.key] = drawPadWhiteSquare(im, 0, 0, im.naturalWidth || im.width, im.naturalHeight || im.height, 1024);
+        renderProViewGrid(gridId, viewObj);
+      } catch (err) {
+        show3dMsg("图片处理失败：" + err.message, "err");
+      } finally {
+        ev.target.value = "";
+      }
+    };
+    slot.appendChild(inp);
+    grid.appendChild(slot);
+  });
+}
+function handoff3dModel(relName, targetMode) {
+  if (!relName) return;
+  const selId = targetMode === "refine" ? "m3dRefSrcSel" : "m3dUtSrcSel";
+  const sel = $(selId);
+  if (sel) {
+    if (![...sel.options].some(o => o.value === relName)) {
+      const opt = document.createElement("option");
+      opt.value = relName; opt.textContent = relName;
+      sel.appendChild(opt);
+    }
+    sel.value = relName;
+  }
+  if (targetMode === "refine") state.m3dRefUpload = null;
+  else state.m3dUtUpload = null;
+  syncProSrcMeta(selId);
+  // Carry over any empty front/left/back/right view slots from Gen tab
+  const dstViews = targetMode === "refine" ? state.m3dRefViews : state.m3dUtViews;
+  ["front", "left", "back", "right"].forEach(k => { if (!dstViews[k] && state.m3dViews[k]) dstViews[k] = state.m3dViews[k]; });
+  switch3dMode(targetMode);
+  const el = targetMode === "refine" ? $("m3dPanelRefine") : $("m3dPanelRetex");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  show3dMsg("已将 " + relName + " 载入" + (targetMode === "refine" ? " Direct3D-V3 精修" : " UltraTex 重绘") + "！确认参考图后点击底部按钮开跑～", "ok");
+}
+function bindProMeshInput(inputId, metaId, storeKey) {
+  const el = $(inputId); if (!el) return;
+  el.onchange = async e => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    if (f.size > 32 * 1024 * 1024) {
+      show3dMsg("模型文件超过 32 MB 上限，请先减面或直接选服务器已有模型。", "err");
+      e.target.value = "";
+      return;
+    }
+    try {
+      const b64 = await new Promise((resolve, reject) => {
+        const rd = new FileReader();
+        rd.onerror = () => reject(new Error("读取模型失败"));
+        rd.onload = () => resolve(String(rd.result || ""));
+        rd.readAsDataURL(f);
+      });
+      state[storeKey] = { filename: f.name, size: f.size, data: b64 };
+      if ($(metaId)) $(metaId).textContent = "已选本地文件：" + f.name + " (" + fmtSize(f.size) + ")";
+      show3dMsg("已载入本地模型：" + f.name + "，记得补全「正面」参考图～", "ok");
+    } catch (err) {
+      show3dMsg("模型读取失败：" + err.message, "err");
+    } finally {
+      e.target.value = "";
+    }
+  };
+}
+async function submitPro3dJob(endpoint, btnId, runLabel, idleLabel, payload, tagBuilder) {
+  if (state.m3dBusy) { show3dMsg("当前已有 3D 任务在运行中，请等待完成再启动下一个～", "err"); return; }
+  show3dMsg("");
+  const btn = $(btnId), t0 = Date.now();
+  state.m3dBusy = true;
+  set3dBtnsDisabled(true); btn.textContent = runLabel + " 0s";
+  if (state.m3dTimer) clearInterval(state.m3dTimer);
+  state.m3dTimer = setInterval(() => { btn.textContent = runLabel + " " + Math.floor((Date.now() - t0) / 1000) + "s"; }, 500);
+  try {
+    let d = await readJsonSafe(await apiFetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
+    if (d.ok && d.status === "running" && d.job_id) {
+      let netErrs = 0;
+      while (true) {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const st = await readJsonSafe(await apiFetch("/generate/status?id=" + encodeURIComponent(d.job_id)));
+          netErrs = 0;
+          if (st.status === "running") continue;
+          d = st;
+          break;
+        } catch (pollErr) {
+          netErrs += 1;
+          if (netErrs >= 6) throw pollErr;
+        }
+      }
+    }
+    if (!d.ok) { show3dMsg(d.error || "任务失败", "err"); return; }
+    show3dMsg("处理完成！已自动载入下方 3D 预览，可直接切「白模/纯色」检视或继续下一步～", "ok");
+    await open3dPreview({ url: d.url, name: d.name, filename: d.filename || "model.glb", size: d.size || 0, tags: tagBuilder(d) });
+    load3dList(true);
+  } catch (e) {
+    show3dMsg("请求失败：" + e.message, "err");
+  } finally {
+    if (state.m3dTimer) { clearInterval(state.m3dTimer); state.m3dTimer = null; }
+    state.m3dBusy = false; set3dBtnsDisabled(false); btn.textContent = idleLabel;
+  }
+}
+$("m3dModeTabs").onclick = e => { const b = e.target.closest("button[data-mode]"); if (b) switch3dMode(b.dataset.mode); };
+$("m3dSendRefineBtn").onclick = () => handoff3dModel(state.m3dCurrentName, "refine");
+$("m3dSendRetexBtn").onclick = () => handoff3dModel(state.m3dCurrentName, "retex");
+bindProMeshInput("m3dRefFileInput", "m3dRefSrcMeta", "m3dRefUpload");
+bindProMeshInput("m3dUtFileInput", "m3dUtSrcMeta", "m3dUtUpload");
+$("m3dRefSrcSel").onchange = () => { state.m3dRefUpload = null; syncProSrcMeta("m3dRefSrcSel"); };
+$("m3dUtSrcSel").onchange = () => { state.m3dUtUpload = null; syncProSrcMeta("m3dUtSrcSel"); };
+$("m3dRefRunBtn").onclick = () => {
+  const srcVal = $("m3dRefSrcSel").value;
+  if (!state.m3dRefUpload && !srcVal) { show3dMsg("请先选择一个要精修的 .glb 模型，或上传本地模型。", "err"); return; }
+  if (!state.m3dRefViews.front) { show3dMsg("Direct3D-V3 精修请至少上传「正面」参考图。", "err"); return; }
+  const views = {};
+  Object.keys(state.m3dRefViews).forEach(k => { if (state.m3dRefViews[k]) views[k] = state.m3dRefViews[k]; });
+  const payload = {
+    source_glb: state.m3dRefUpload ? "" : srcVal,
+    source_glb_b64: state.m3dRefUpload ? state.m3dRefUpload.data : "",
+    source_filename: state.m3dRefUpload ? state.m3dRefUpload.filename : "",
+    views,
+    stage_max: $("m3dRefStage").value || "1536",
+    remesh_res: Number($("m3dRefRemesh").value) || 384,
+    target_faces: Number($("m3dRefFaces").value),
+    steps: Number($("m3dRefSteps").value) || 15,
+    cfg_override: Number($("m3dRefCfg").value) || 4.0,
+    bg_remove: !!$("m3dRefBgRemove").checked,
+    seed: $("m3dRefSeed").value === "" ? 2026 : Number($("m3dRefSeed").value),
+    async: true
+  };
+  submitPro3dJob(
+    "/3d/refine", "m3dRefRunBtn", "V3 精修中...", "💎 启动 Direct3D-V3 1.1 几何精修 (.glb)", payload,
+    d => ["Direct3D-V3 " + (d.version || ""), String(d.precision || "").toUpperCase(), (d.stages_run || []).join("→"), "Remesh " + d.remesh_res, d.target_faces > 0 ? (d.target_faces + " 面") : "原面数", d.elapsed + "s"].filter(Boolean)
+  );
+};
+$("m3dUtRunBtn").onclick = () => {
+  const srcVal = $("m3dUtSrcSel").value;
+  if (!state.m3dUtUpload && !srcVal) { show3dMsg("请先选择一个要重绘贴图的 .glb 模型，或上传本地模型。", "err"); return; }
+  if (!state.m3dUtViews.front) { show3dMsg("UltraTex 重绘贴图请至少上传「正面」参考图。", "err"); return; }
+  const orbitMode = $("m3dUtOrbit").value || "6";
+  const allowKeys = orbitMode === "4" ? ["front", "right", "back", "left"] : ["front", "right", "back", "left", "top"];
+  const views = {};
+  allowKeys.forEach(k => { if (state.m3dUtViews[k]) views[k] = state.m3dUtViews[k]; });
+  const payload = {
+    source_glb: state.m3dUtUpload ? "" : srcVal,
+    source_glb_b64: state.m3dUtUpload ? state.m3dUtUpload.data : "",
+    source_filename: state.m3dUtUpload ? state.m3dUtUpload.filename : "",
+    views,
+    orbit_mode: orbitMode,
+    render_res: Number($("m3dUtRenderRes").value) || 1024,
+    texture_size: Number($("m3dUtTexSize").value) || 4096,
+    pbr_mode: $("m3dUtMode").value || "albedo",
+    auto_unwrap: !!$("m3dUtAutoUnwrap").checked,
+    bg_remove: !!$("m3dUtBgRemove").checked,
+    fill_unseen: !!$("m3dUtFillUnseen").checked,
+    blend_exponent: Number($("m3dUtBlend").value) || 4.0,
+    steps_albedo: Number($("m3dUtStepsAlb").value) || 4,
+    steps_mr: Number($("m3dUtStepsMr").value) || 8,
+    use_sparse_attn: !!$("m3dUtSparse").checked,
+    seed: $("m3dUtSeed").value === "" ? 1 : Number($("m3dUtSeed").value),
+    async: true
+  };
+  submitPro3dJob(
+    "/3d/retex", "m3dUtRunBtn", "UltraTex 重绘中...", "🎨 启动 UltraTex 2K/4K 重绘贴图 (.glb)", payload,
+    d => ["UltraTex", String(d.precision || "").toUpperCase(), d.pbr_mode === "pbr" ? "全套 PBR" : "纯色 Albedo", (d.orbit_views || 6) + "视角", (d.texture_size || 4096) + "px", d.elapsed + "s"].filter(Boolean)
+  );
+};
+renderMossEditGrid(); renderProViewGrid("m3dRefViewGrid", state.m3dRefViews); renderProViewGrid("m3dUtViewGrid", state.m3dUtViews); syncUI(); syncM3dEngineUI(); switchView(state.defaultView || "3d"); loadModels(); loadGallery();
 </script>
 </body>
 </html>
@@ -7901,6 +9036,148 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
                 self._send_json(500, {"ok": False, "error": _friendly_error(str(exc))})
+            return
+
+        if path in ("/3d/refine", "/3d/retex"):
+            req = self._read_json_obj(max_bytes=MAX_UPLOAD_JSON_BYTES)
+            if req is None:
+                return
+            t0 = time.monotonic()
+            t0_wall = time.time()
+            saved_paths: list[str] = []
+            handed_off_cleanup = False
+            try:
+                is_refine = path == "/3d/refine"
+                raw_views = req.get("views") if isinstance(req.get("views"), dict) else {}
+                if not (isinstance(raw_views.get("front"), str) and raw_views.get("front", "").strip()):
+                    raise ValueError("请至少上传「正面」参考图。")
+                src_glb = str(req.get("source_glb") or "").strip()
+                src_b64 = str(req.get("source_glb_b64") or "").strip()
+                src_fname = str(req.get("source_filename") or "upload.glb").strip()
+                if not src_glb and not src_b64:
+                    raise ValueError("请先选择一个已有 .glb 模型，或上传本地模型文件。")
+
+                stage_max = str(req.get("stage_max", "1536")).strip()
+                if stage_max not in ("512", "1024", "1536"):
+                    stage_max = "1536"
+                orbit_mode = str(req.get("orbit_mode", "6")).strip()
+                orbit_6 = orbit_mode != "4"
+                pbr_mode = str(req.get("pbr_mode", "albedo")).strip().lower()
+                if pbr_mode not in ("albedo", "pbr"):
+                    pbr_mode = "albedo"
+                auto_unwrap = bool(req.get("auto_unwrap", False))
+
+                # Pre-validate weights & live ComfyUI nodes before writing temp files
+                info_local = discover_models(check_remote=False)
+                pro_info = ((info_local.get("stack3d") or {}).get("pro")) or {}
+                if is_refine:
+                    d3_info = pro_info.get("direct3d_v3") or {}
+                    d3_files = d3_info.get("files") or {}
+                    if not d3_info.get("ready"):
+                        raise ValueError("未找到 Direct3D-V3 权重，请先运行 setup_v72_pro3d.sh 部署。")
+                    if stage_max in ("1024", "1536") and not (d3_files.get("m1024") or {}).get("ready"):
+                        raise ValueError("缺少 Direct3D-V3 1024 权重，请先运行 setup_v72_pro3d.sh 或切到 512 档。")
+                    if stage_max == "1536" and not (d3_files.get("m1536") or {}).get("ready"):
+                        raise ValueError("缺少 Direct3D-V3 1536 权重，请先运行 setup_v72_pro3d.sh 或切到 1024 档。")
+                else:
+                    ut_info = pro_info.get("ultratex") or {}
+                    if not ut_info.get("ready"):
+                        raise ValueError("未找到 UltraTex 权重，请先运行 setup_v72_pro3d.sh 部署。")
+                    if pbr_mode == "pbr" and not ut_info.get("mr_ready"):
+                        raise ValueError("缺少 UltraTex Metallic/Roughness LoRA，请先切到「纯色 Albedo」或运行 setup_v72_pro3d.sh。")
+
+                if not check_comfy_ok():
+                    raise ValueError("ComfyUI 当前离线或未响应 (127.0.0.1:8188)，请先启动 ComfyUI 后重试。")
+                nodes_live = _check_3d_nodes()
+                if is_refine and not nodes_live.get("direct3d_v3"):
+                    raise ValueError("当前 ComfyUI 缺少 Direct3D-V3 原生节点（需 ComfyUI >= 0.49.0），请先运行 setup_v72_pro3d.sh 升级。")
+                if not is_refine:
+                    if not nodes_live.get("ultratex"):
+                        raise ValueError("当前 ComfyUI 缺少 UltraTex 原生节点（需 ComfyUI >= 0.46.0），请先运行 setup_v72_pro3d.sh 升级。")
+                    if auto_unwrap and not nodes_live.get("unwrap_mesh"):
+                        raise ValueError("当前 ComfyUI 缺少 UnwrapMesh 自动展 UV 节点。")
+
+                in_dir = os.path.join(COMFY_DIR, "input")
+                in_3d_dir = os.path.join(in_dir, "3d")
+                if src_b64:
+                    mesh_rel, mesh_abs = _save_mesh_b64(src_b64, src_fname, in_3d_dir)
+                else:
+                    mesh_rel, mesh_abs = _stage_source_mesh(src_glb, COMFY_DIR)
+                saved_paths.append(mesh_abs)
+
+                allowed_slots = ("front", "left", "back", "right", "top", "bottom") if (is_refine or orbit_6) else ("front", "right", "back", "left")
+                saved_views: dict[str, str] = {}
+                for slot in allowed_slots:
+                    b64 = raw_views.get(slot)
+                    if isinstance(b64, str) and b64.strip():
+                        saved_name = _save_ref_b64(b64, in_dir)
+                        saved_views[slot] = saved_name
+                        saved_paths.append(os.path.join(in_dir, saved_name))
+
+                if is_refine:
+                    wf, meta = build_direct3d_v3_workflow(
+                        mesh_rel_path=mesh_rel,
+                        views=saved_views,
+                        stage_max=stage_max,
+                        remesh_res=req.get("remesh_res", 384),
+                        target_faces=req.get("target_faces", 200000),
+                        steps=req.get("steps", 15),
+                        cfg_override=req.get("cfg_override", 4.0),
+                        bg_remove=bool(req.get("bg_remove", True)),
+                        seed=req.get("seed", 2026),
+                        models_info=info_local,
+                        nodes_info=nodes_live,
+                    )
+                else:
+                    wf, meta = build_ultratex_workflow(
+                        mesh_rel_path=mesh_rel,
+                        views=saved_views,
+                        orbit_mode=orbit_mode,
+                        render_res=req.get("render_res", 1024),
+                        texture_size=req.get("texture_size", 4096),
+                        pbr_mode=pbr_mode,
+                        auto_unwrap=auto_unwrap,
+                        fill_unseen=bool(req.get("fill_unseen", True)),
+                        blend_exponent=req.get("blend_exponent", 4.0),
+                        bg_remove=bool(req.get("bg_remove", True)),
+                        steps_albedo=req.get("steps_albedo", 4),
+                        steps_mr=req.get("steps_mr", 8),
+                        use_sparse_attn=bool(req.get("use_sparse_attn", False)),
+                        seed=req.get("seed", 1),
+                        models_info=info_local,
+                        nodes_info=nodes_live,
+                    )
+
+                if bool(req.get("async", True)):
+                    job_id = _start_3d_job(wf, meta, t0, t0_wall, cleanup_paths=saved_paths)
+                    handed_off_cleanup = True
+                    self._send_json(200, {"ok": True, "status": "running", "job_id": job_id})
+                    return
+                glb = _submit_and_wait_3d(wf, t0_wall, str(meta.get("save_prefix", "")))
+                fname = glb["filename"]
+                sub = glb["subfolder"].strip("/")
+                rel = f"{sub}/{fname}" if sub else fname
+                out_path = _resolve_safe_file(os.path.join(COMFY_DIR, "output"), rel, GLB_EXTS)
+                self._send_json(200, {
+                    "ok": True,
+                    "name": rel,
+                    "filename": fname,
+                    "url": "/3d/file?name=" + urllib.parse.quote(rel),
+                    "size": os.path.getsize(out_path) if out_path else 0,
+                    "elapsed": round(time.monotonic() - t0, 2),
+                    **meta,
+                })
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": _friendly_error(str(exc))})
+            finally:
+                if not handed_off_cleanup:
+                    for p in saved_paths:
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
             return
 
         if path != "/generate":
