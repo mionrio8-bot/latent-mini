@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-APP_SHA="${APP_SHA:-5b56a371ae890d7461618f5bdefe6bd21c83c00a}"
+APP_SHA="${APP_SHA:-2e52b14c6ff03c3e63f66106b24431a4333c9601}"
 APP_PATH="/workspace/app.py"
 APP_LOG="/workspace/app.log"
 VIEWER_JS="/workspace/model-viewer.min.js"
@@ -312,7 +312,7 @@ echo "--- [3/6] 拉取 Latent Mini v7.0 app.py ---"
 NEED_APP_DL=0
 if [[ "$FORCE_UPDATE_APP" == "1" || ! -s "$APP_PATH" ]]; then
   NEED_APP_DL=1
-elif [[ "$FORCE_UPDATE_APP" == "auto" ]] && ! grep -q 'APP_VERSION = "v7.0"' "$APP_PATH" 2>/dev/null; then
+elif [[ "$FORCE_UPDATE_APP" == "auto" ]] && ! grep -q 'APP_VERSION = "v7.1"' "$APP_PATH" 2>/dev/null; then
   NEED_APP_DL=1
 fi
 if (( NEED_APP_DL == 1 )); then
