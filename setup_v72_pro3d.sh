@@ -251,7 +251,7 @@ files_missing = not (comfy_dir / "comfy_extras" / "nodes_direct3d_v3.py").is_fil
 nodes_missing = False
 try:
     info = json.loads(urllib.request.urlopen("http://127.0.0.1:8188/object_info", timeout=4).read().decode())
-    for n in ("Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct3DV3Decode", "UltraTexConditioning", "CreateCameraOrbit", "BakeTextureFromViews"):
+    for n in ("Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct3DV3Decode", "UltraTexConditioning", "CreateCameraOrbit", "BakeTextureFromViews", "SplitImageChannels"):
         if not isinstance(info.get(n), dict):
             nodes_missing = True
             break
@@ -260,6 +260,38 @@ except Exception:
 print("1" if (ver_old or files_missing or nodes_missing) else "0")
 PY
 )"
+
+tarball_upgrade_comfy() {
+  local tmpd tgz src_dir
+  tmpd="$(mktemp -d)"
+  tgz="${tmpd}/comfyui.tar.gz"
+  local url_direct="https://github.com/Comfy-Org/ComfyUI/archive/refs/heads/master.tar.gz"
+  echo "↓ 无 .git 目录，改用官方 master 源码包安全覆盖升级（保留 models/custom_nodes/input/output/user/venv）..."
+  if [[ -n "$GH_PROXY" ]]; then
+    if ! curl -fL --connect-timeout 15 --max-time 180 --retry 2 "${GH_PROXY}${url_direct}" -o "$tgz"; then
+      rm -f "$tgz"
+      curl -fL --connect-timeout 15 --max-time 180 --retry 2 "$url_direct" -o "$tgz"
+    fi
+  else
+    curl -fL --connect-timeout 15 --max-time 180 --retry 2 "$url_direct" -o "$tgz"
+  fi
+  if ! tar -xzf "$tgz" -C "$tmpd"; then
+    rm -rf "$tmpd"
+    echo "❌ 解压 ComfyUI 源码包失败。"
+    return 1
+  fi
+  src_dir="$(find "$tmpd" -mindepth 1 -maxdepth 1 -type d -name 'ComfyUI-*' | head -n 1)"
+  if [[ -z "$src_dir" || ! -f "${src_dir}/main.py" || ! -f "${src_dir}/comfy_extras/nodes_direct3d_v3.py" ]]; then
+    rm -rf "$tmpd"
+    echo "❌ 下载的 ComfyUI 源码包不完整（缺少 main.py 或 nodes_direct3d_v3.py）。"
+    return 1
+  fi
+  # Strictly remove user-data folders from extracted source so live data can never be touched
+  rm -rf "${src_dir}/models" "${src_dir}/custom_nodes" "${src_dir}/input" "${src_dir}/output" "${src_dir}/user" "${src_dir}/venv" "${src_dir}/.git"
+  cp -a "${src_dir}/." "${COMFY_DIR}/"
+  rm -rf "$tmpd"
+  return 0
+}
 
 if [[ "$SKIP_COMFY_UPGRADE" == "1" ]]; then
   echo "⏭ 已跳过 ComfyUI 升级 (SKIP_COMFY_UPGRADE=1)"
@@ -290,7 +322,16 @@ elif [[ "$NEED_UPGRADE" == "1" ]]; then
       exit 1
     fi
   else
-    echo "⚠ ${COMFY_DIR} 不是 Git 仓库，跳过自动升级。"
+    if tarball_upgrade_comfy; then
+      pip_install_safe "${COMFY_DIR}/requirements.txt"
+      verify_rocm_torch
+      COMFY_UPGRADE_NEEDED=1
+      NEW_VER="$(read_comfy_version)"
+      echo "✓ ComfyUI 已通过源码包升级到: ${NEW_VER}"
+    else
+      echo "❌ ComfyUI 升级失败！Direct3D-V3 需要 ComfyUI >= 0.49.0。"
+      exit 1
+    fi
   fi
 else
   echo "✓ ComfyUI 已满足 Direct3D-V3 / UltraTex 节点要求 (${CUR_VER})"
@@ -395,14 +436,45 @@ elif [[ "$RESTART_COMFY" == "auto" && "$COMFY_UPGRADE_NEEDED" == "1" ]]; then
 fi
 
 if [[ "$SHOULD_RESTART" == "1" ]]; then
-  echo "↻ 检测到 ComfyUI 已升级，正在重启以加载新节点 ..."
-  pkill -f "python.*${COMFY_DIR}/main.py" 2>/dev/null || pkill -f "main.py.*--port 8188" 2>/dev/null || true
-  for _ in $(seq 1 15); do
-    if ! pgrep -f "python.*${COMFY_DIR}/main.py" >/dev/null 2>&1 && ! pgrep -f "main.py.*--port 8188" >/dev/null 2>&1; then
-      break
-    fi
+  echo "↻ 检测到 ComfyUI 已升级，正在停止旧进程以加载新节点 ..."
+  OLD_PIDS="$("$PY_BIN" - "$COMFY_DIR" <<'PY' 2>/dev/null || true
+import os, pathlib, sys
+target = os.path.realpath(sys.argv[1])
+pids = []
+for p in pathlib.Path("/proc").iterdir():
+    if not p.name.isdigit():
+        continue
+    pid = int(p.name)
+    if pid == os.getpid():
+        continue
+    try:
+        cmd = (p / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
+        if "main.py" not in cmd:
+            continue
+        cwd = os.path.realpath(str(p / "cwd"))
+        if cwd == target or target in cmd:
+            pids.append(str(pid))
+    except Exception:
+        pass
+print(" ".join(pids))
+PY
+)"
+  if [[ -n "$OLD_PIDS" ]]; then
+    echo "  停止 PID: ${OLD_PIDS}"
+    kill -TERM $OLD_PIDS 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      ALIVE=0
+      for pid in $OLD_PIDS; do
+        kill -0 "$pid" 2>/dev/null && ALIVE=1
+      done
+      (( ALIVE == 0 )) && break
+      sleep 1
+    done
+    for pid in $OLD_PIDS; do
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    done
     sleep 1
-  done
+  fi
 fi
 
 if ! curl -sf --max-time 2 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
